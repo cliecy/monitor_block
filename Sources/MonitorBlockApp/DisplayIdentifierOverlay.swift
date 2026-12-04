@@ -13,7 +13,12 @@ final class DisplayIdentifierOverlay {
 
     private init() {}
 
-    func identify(displays: [DisplayInfo], onlyUUID: String? = nil, duration: TimeInterval = 2.4) {
+    func identify(
+        displays: [DisplayInfo],
+        onlyUUID: String? = nil,
+        duration: TimeInterval = 2.4,
+        inputPortInfo: [CGDirectDisplayID: (label: String, isConfirmed: Bool)] = [:]
+    ) {
         dismissImmediately()
 
         let infoByID = Dictionary(uniqueKeysWithValues: displays.map { ($0.id, $0) })
@@ -49,7 +54,7 @@ final class DisplayIdentifierOverlay {
             window.hasShadow = true
             window.ignoresMouseEvents = true
             window.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
-            window.contentView = NSHostingView(rootView: IdentifyBadgeView(display: info))
+            window.contentView = NSHostingView(rootView: IdentifyBadgeView(display: info, inputPort: inputPortInfo[displayID]))
             window.orderFrontRegardless()
             windows.append(window)
         }
@@ -92,6 +97,7 @@ final class DisplayIdentifierOverlay {
 
 private struct IdentifyBadgeView: View {
     let display: DisplayInfo
+    let inputPort: (label: String, isConfirmed: Bool)?
 
     var body: some View {
         VStack(spacing: 8) {
@@ -102,6 +108,29 @@ private struct IdentifyBadgeView: View {
                     .font(.system(size: 28, weight: .bold))
                     .lineLimit(1)
                     .minimumScaleFactor(0.6)
+            }
+
+            if let port = inputPort {
+                // 标注的是「显示器机身输入口」，不是 Mac 侧接口；
+                // 未经硬件回读确认的仅按「上次记录」展示
+                HStack(spacing: 6) {
+                    Image(systemName: "cable.connector")
+                        .font(.system(size: 12, weight: .semibold))
+                    Text("显示器输入口 \(port.label)")
+                    if !port.isConfirmed {
+                        Text("· 上次记录")
+                            .foregroundColor(.white.opacity(0.75))
+                    }
+                }
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 4)
+                .background(
+                    (port.isConfirmed ? Color.accentColor : Color.white)
+                        .opacity(port.isConfirmed ? 0.9 : 0.22)
+                )
+                .cornerRadius(6)
             }
 
             HStack(spacing: 10) {

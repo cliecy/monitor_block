@@ -882,7 +882,13 @@ public final class AudioManager: @unchecked Sendable {
         let raw = ddcBackend.readInputSource(endpointIndex: ctx.resolvedIndex, hint: ctx.hint)
         let calibrated = calibratedCodesMap(forLookupKeys: ctx.lookupKeys)
         let active = DisplayInputSource.resolve(from: raw, calibrated: calibrated)
-        let status = DisplayInputStatus(activeSource: active, rawRead: raw, calibratedCodes: calibrated)
+        // 刚刚完成一次真实硬件回读：能解析出端口即为「已硬件确认」
+        let status = DisplayInputStatus(
+            activeSource: active,
+            rawRead: raw,
+            calibratedCodes: calibrated,
+            isHardwareConfirmed: active != nil
+        )
         lock.lock()
         cachedInputStatuses[ctx.primaryKey] = status
         lock.unlock()
@@ -952,7 +958,13 @@ public final class AudioManager: @unchecked Sendable {
         let updatedCodes = calibratedCodesMap(forLookupKeys: ctx.lookupKeys)
         let rawRead = existingStatus?.rawRead ?? DDCInputReadResult()
         let resolvedActive = DisplayInputSource.resolve(from: rawRead, calibrated: updatedCodes) ?? existingStatus?.activeSource
-        let updated = DisplayInputStatus(activeSource: resolvedActive, rawRead: rawRead, calibratedCodes: updatedCodes)
+        // rawRead 来自缓存而非实时回读，绝不能标为「已硬件确认」
+        let updated = DisplayInputStatus(
+            activeSource: resolvedActive,
+            rawRead: rawRead,
+            calibratedCodes: updatedCodes,
+            isHardwareConfirmed: false
+        )
         lock.lock()
         cachedInputStatuses[ctx.primaryKey] = updated
         lock.unlock()
@@ -1408,7 +1420,9 @@ public final class AudioManager: @unchecked Sendable {
         let updated = DisplayInputStatus(
             activeSource: source,
             rawRead: rawRead,
-            calibratedCodes: calibratedCodesMap(forLookupKeys: lookupKeys)
+            calibratedCodes: calibratedCodesMap(forLookupKeys: lookupKeys),
+            // 校准动作本身就是一次实时的当前端口硬件回读（preferredCode 非空才会走到这里）
+            isHardwareConfirmed: rawRead.hasValidCode
         )
         lock.lock()
         cachedInputStatuses[primaryKey] = updated

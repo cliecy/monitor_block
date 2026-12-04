@@ -62,6 +62,24 @@ final class AppViewModel: ObservableObject {
     @Published var ddcBrightness: [Int: Double] = [:]
     @Published var inputStatuses: [Int: DisplayInputStatus] = [:]
     @Published var switchingInputs: [Int: DisplayInputSource] = [:]
+    /// 每个端点上「当前有效切换操作」的独立 token。
+    /// 连续两次切到同一个输入口时，仅靠 source 无法区分新旧操作；
+    /// 回调只在 token 匹配时清理进行中状态，避免旧回调把新操作的按钮一直禁用/提前解禁。
+    private var activeInputSwitchTokens: [Int: UUID] = [:]
+    /// 每台显示器（按 UUID）最近一次由用户明确切换或校准的端口。
+    /// 仅内存保存：回读失败、刷新或重连时用它重建「上次记录」；重启后无记录则隐藏标注，
+    /// 避免把早已过期的硬件回读值冒充为当前输入口。
+    private var lastSelectedInputs: [String: DisplayInputSource] = [:]
+    /// 异步输入口回读任务的轮次：新一轮探测或显示器拓扑变化时递增，使在途旧任务结果失效
+    /// 全局探测轮次：仅在发起新一轮 probe 时递增，只用于旧全局探测互斥
+    private var inputProbeGeneration: UInt64 = 0
+    /// 拓扑版本：仅在显示器拓扑 / 端点映射确实变化时递增，按屏操作共用
+    private var inputTopologyVersion: UInt64 = 0
+    private var lastInputProbeTopologyKey: String = ""
+    /// 所有会改端口状态的异步操作的全局单调序号（按显示器 UUID 判断新旧）
+    private var inputOperationSequence: UInt64 = 0
+    private var latestInputOperationSequence: [String: UInt64] = [:]
+    private var lastRecordedSwitchSequence: [String: UInt64] = [:]
     @Published var inputProtocolMode: InputSourceProtocolMode = .auto
     @Published var displayInputProtocols: [String: InputSourceProtocolMode] = [:]
 
@@ -173,6 +191,7 @@ final class AppViewModel: ObservableObject {
         let rawEndpoints = audioManager.listDDCEndpoints()
         let displayMapping = audioManager.matchAllDDCEndpoints(for: displays, endpoints: rawEndpoints)
         displayToDDCIndex = displayMapping
+        invalidateInputProbesIfTopologyChanged()
 
         // 按显示器物理从左到右的顺序排列 DDC 音量卡片（与「显示器」「布局」页视觉顺序完全一致）
         let displayOrderByDDCIndex: [Int: Int] = {
@@ -234,9 +253,15 @@ final class AppViewModel: ObservableObject {
                 nextVolumes[ep.index] = ddcVolumes[ep.index] ?? 0.5
             }
             nextMuted[ep.index] = ep.isMuted
-            if let cachedStatus = audioManager.cachedDisplayInputStatus(endpointIndex: ep.index, displayUUID: matchedUUID) {
-                nextInputStatuses[ep.index] = cachedStatus
-            }
+            // 缓存里的 activeSource 是上一次硬件回读结果，刷新后已过期；
+            // 端口值只能来自该显示器上次明确选择/校准的记录，没有记录就隐藏。
+            let cachedStatus = audioManager.cachedDisplayInputStatus(endpointIndex: ep.index, displayUUID: matchedUUID)
+            nextInputStatuses[ep.index] = recordedInputStatus(
+                for: matchedUUID,
+                calibratedCodes: cachedStatus?.calibratedCodes
+                    ?? inputStatuses[ep.index]?.calibratedCodes
+                    ?? [:]
+            )
         }
 
         ddcCapabilities = nextCapabilities
@@ -251,11 +276,17 @@ final class AppViewModel: ObservableObject {
     }
 
     func probeDDCStateAsync(forceCapabilities: Bool = false) {
-        let targets: [(index: Int, uuid: String?)] = ddcEndpoints.map { ep in
+        // 为每个端点分配按屏请求序号：之后该屏发起切换 / 重读时，这次探测的旧结果会自动失效
+        let targets: [(index: Int, uuid: String?, key: String, seq: UInt64)] = ddcEndpoints.map { ep in
             let uuid = displayToDDCIndex.first(where: { $0.value == ep.index })?.key
-            return (ep.index, uuid)
+            let key = uuid ?? "endpoint:\(ep.index)"
+            return (ep.index, uuid, key, beginInputOperation(for: key))
         }
         guard !targets.isEmpty else { return }
+        // 新一轮探测使在途的旧全局探测结果失效（不影响按屏切换回调）
+        inputProbeGeneration &+= 1
+        let generation = inputProbeGeneration
+        let topologyVersion = inputTopologyVersion
         let audioMgr = audioManager
 
         Task.detached(priority: .userInitiated) {
@@ -281,8 +312,12 @@ final class AppViewModel: ObservableObject {
 
             let finalCaps = capsMap
             let finalInputs = inputMap
+            let targetUUIDs = Dictionary(uniqueKeysWithValues: targets.map { ($0.index, $0.uuid) })
+            let targetOps = Dictionary(uniqueKeysWithValues: targets.map { ($0.index, ($0.key, $0.seq)) })
             await MainActor.run { [weak self] in
-                guard let self else { return }
+                guard let self,
+                      generation == self.inputProbeGeneration,
+                      topologyVersion == self.inputTopologyVersion else { return }
                 for (idx, caps) in finalCaps {
                     self.ddcCapabilities[idx] = caps
                 }
@@ -294,15 +329,43 @@ final class AppViewModel: ObservableObject {
                         self.ddcVolumes[ep.index] = Double(vol) / 100.0
                     }
                 }
-                for (idx, status) in finalInputs {
-                    if status.activeSource == nil, let prevActive = self.inputStatuses[idx]?.activeSource {
-                        self.inputStatuses[idx] = DisplayInputStatus(
-                            activeSource: prevActive,
-                            rawRead: status.rawRead,
-                            calibratedCodes: status.calibratedCodes
-                        )
+                for idx in targetUUIDs.keys {
+                    let uuid = targetUUIDs[idx] ?? nil
+                    guard InputProbeWriteGuard.canWrite(
+                        endpointIndex: idx,
+                        displayUUID: uuid,
+                        currentMapping: self.displayToDDCIndex
+                    ) else {
+                        // 端点已被重连复用或 UUID 无法核对：旧回调直接跳过，绝不删除该索引
+                        // 现在可能已属于另一台显示器的状态；旧状态由处理拓扑变化的同步 refresh 全量重建清理
+                        continue
+                    }
+                    if let op = targetOps[idx],
+                       !InputProbeWriteGuard.isLatest(
+                        captured: op.1,
+                        current: self.latestInputOperationSequence[op.0]
+                       ) {
+                        // 该屏在探测期间发起了更新的切换 / 重读，本次探测结果对这屏已过期
+                        continue
+                    }
+                    if let status = finalInputs[idx] {
+                        if status.activeSource != nil {
+                            // 本次实时回读成功，可直接标为「已硬件确认」
+                            self.inputStatuses[idx] = status
+                        } else {
+                            // 本次回读失败：改取该显示器上次切换/校准记录，没有记录则隐藏
+                            self.inputStatuses[idx] = self.recordedInputStatus(
+                                for: uuid,
+                                rawRead: status.rawRead,
+                                calibratedCodes: status.calibratedCodes
+                            )
+                        }
                     } else {
-                        self.inputStatuses[idx] = status
+                        // DDC 不可达 / 已拔出：清除旧读数，绝不保留上一次的「已确认」
+                        self.inputStatuses[idx] = self.recordedInputStatus(
+                            for: uuid,
+                            calibratedCodes: self.inputStatuses[idx]?.calibratedCodes ?? [:]
+                        )
                     }
                 }
                 self.volume = updatedSnapshot.volume
@@ -314,25 +377,81 @@ final class AppViewModel: ObservableObject {
         }
     }
 
+    /// 发起一次会改写端口状态的异步操作，返回其单调序号；同一 key 上旧操作自动失效。
+    private func beginInputOperation(for key: String) -> UInt64 {
+        inputOperationSequence &+= 1
+        let seq = inputOperationSequence
+        latestInputOperationSequence[key] = seq
+        return seq
+    }
+
+    /// 仅在显示器拓扑或端点映射确实变化时递增轮次，避免普通 UI 刷新误伤在途探测。
+    private func invalidateInputProbesIfTopologyChanged() {
+        let key = displays.map { "\($0.uuid):\($0.id):\($0.isActive)" }.sorted().joined(separator: "|")
+            + "##" + displayToDDCIndex.map { "\($0.key)->\($0.value)" }.sorted().joined(separator: ",")
+        if key != lastInputProbeTopologyKey {
+            lastInputProbeTopologyKey = key
+            inputTopologyVersion &+= 1
+        }
+    }
+
+    /// 回读失败 / 刷新重建 / DDC 不可达时的唯一回退来源：
+    /// `activeSource` 只取自该显示器上次由用户明确切换或校准的端口；没有记录就返回 nil（UI 隐藏标注）。
+    /// 绝不复用过期的硬件回读值——哪怕它上一次曾被标为「已硬件确认」。
+    private func recordedInputStatus(
+        for displayUUID: String?,
+        rawRead: DDCInputReadResult = DDCInputReadResult(),
+        calibratedCodes: [DisplayInputSource: DDCInputCode] = [:]
+    ) -> DisplayInputStatus {
+        DisplayInputStatus.recorded(
+            selectedSource: displayUUID.flatMap { lastSelectedInputs[$0] },
+            rawRead: rawRead,
+            calibratedCodes: calibratedCodes
+        )
+    }
+
     func refreshAllInputStatusesAsync() {
         probeDDCStateAsync(forceCapabilities: false)
     }
 
-    func refreshSingleInputStatusAsync(endpointIndex: Int, displayUUID: String? = nil) {
+    func refreshSingleInputStatusAsync(endpointIndex: Int, displayUUID: String) {
+        // 单屏重读同样会按端点读硬件并写入缓存；UUID 为空或端点已被复用时直接取消。
+        // displayUUID 设为必传：编译器会检查每个入口都拿到目标显示器身份，避免静默跳过刷新。
+        guard !displayUUID.isEmpty else { return }
+        let latestDisplays = displayManager.listDisplays(includeBuiltin: true)
+        audioManager.updateKnownDisplays(latestDisplays)
+        let liveMapping = audioManager.matchAllDDCEndpoints(for: latestDisplays)
+        guard let readIndex = InputProbeWriteGuard.resolveCommandTarget(
+            displayUUID: displayUUID,
+            currentMapping: liveMapping
+        ) else { return }
+
         let audioMgr = audioManager
+        let topologyVersion = inputTopologyVersion
+        let readSeq = beginInputOperation(for: displayUUID)
         Task.detached(priority: .userInitiated) {
-            let status = audioMgr.readDisplayInputStatus(endpointIndex: endpointIndex, displayUUID: displayUUID)
+            let status = audioMgr.readDisplayInputStatus(endpointIndex: readIndex, displayUUID: displayUUID)
             await MainActor.run { [weak self] in
                 guard let self else { return }
-                let targetIdx = displayUUID.flatMap { self.displayToDDCIndex[$0] } ?? endpointIndex
-                if status.activeSource == nil, let prevActive = self.inputStatuses[targetIdx]?.activeSource {
-                    self.inputStatuses[targetIdx] = DisplayInputStatus(
-                        activeSource: prevActive,
+                let targetIdx = self.displayToDDCIndex[displayUUID] ?? readIndex
+                guard InputProbeWriteGuard.canApplyInputOperation(
+                    capturedTopologyVersion: topologyVersion,
+                    currentTopologyVersion: self.inputTopologyVersion,
+                    capturedSequence: readSeq,
+                    currentSequence: self.latestInputOperationSequence[displayUUID],
+                    endpointIndex: targetIdx,
+                    displayUUID: displayUUID,
+                    currentMapping: self.displayToDDCIndex
+                ) else { return }
+                if status.activeSource != nil {
+                    self.inputStatuses[targetIdx] = status
+                } else {
+                    // 本次回读失败：只认该显示器上次切换/校准记录，绝不降级沿用过期回读值
+                    self.inputStatuses[targetIdx] = self.recordedInputStatus(
+                        for: displayUUID,
                         rawRead: status.rawRead,
                         calibratedCodes: status.calibratedCodes
                     )
-                } else {
-                    self.inputStatuses[targetIdx] = status
                 }
             }
         }
@@ -475,7 +594,16 @@ final class AppViewModel: ObservableObject {
     }
 
     func identifyDisplays(onlyUUID: String? = nil) {
-        DisplayIdentifierOverlay.shared.identify(displays: displays, onlyUUID: onlyUUID)
+        var portInfo: [CGDirectDisplayID: (label: String, isConfirmed: Bool)] = [:]
+        for item in displays {
+            guard !item.isBuiltin,
+                  let idx = displayToDDCIndex[item.uuid],
+                  ddcCapabilities[idx]?.isReachable != false,
+                  let status = inputStatuses[idx],
+                  let activeSource = status.activeSource else { continue }
+            portInfo[item.id] = (activeSource.label, status.isHardwareConfirmed)
+        }
+        DisplayIdentifierOverlay.shared.identify(displays: displays, onlyUUID: onlyUUID, inputPortInfo: portInfo)
     }
 
     // MARK: - Custom Display Naming
@@ -722,10 +850,24 @@ final class AppViewModel: ObservableObject {
         let latestDisplays = displayManager.listDisplays(includeBuiltin: true)
         audioManager.updateKnownDisplays(latestDisplays)
         let liveMapping = audioManager.matchAllDDCEndpoints(for: latestDisplays)
-        let resolvedIndex = liveMapping[displayUUID] ?? endpointIndex
         displayToDDCIndex = liveMapping
+        // 严禁用调用方传来的旧 endpointIndex 兜底：重连后该索引可能已属于另一台屏，
+        // 命令一旦发出，回调校验也无法撤回。
+        guard let resolvedIndex = InputProbeWriteGuard.resolveCommandTarget(
+            displayUUID: displayUUID,
+            currentMapping: liveMapping
+        ) else {
+            showBanner("「\(displayName)」已不在当前显示器拓扑中，已取消切换以避免误操作其他屏幕。", isError: true)
+            return
+        }
+        // 切换只推进「本屏」请求序号，不碰全局探测轮次：
+        // 否则右屏切换会让中屏的成功回调被作废，中屏继续显示旧输入口
+        let topologyVersion = inputTopologyVersion
+        let operationSeq = beginInputOperation(for: displayUUID)
 
+        let switchToken = UUID()
         switchingInputs[resolvedIndex] = source
+        activeInputSwitchTokens[resolvedIndex] = switchToken
         showBanner("正在将「\(displayName)」切换至 \(source.label)…", isError: false, autoClear: false)
 
         let audioMgr = audioManager
@@ -740,32 +882,76 @@ final class AppViewModel: ObservableObject {
             )
             await MainActor.run { [weak self] in
                 guard let self else { return }
-                self.switchingInputs.removeValue(forKey: resolvedIndex)
-                if ok {
-                    let existing = self.inputStatuses[resolvedIndex]
-                    self.inputStatuses[resolvedIndex] = DisplayInputStatus(
-                        activeSource: source,
-                        rawRead: existing?.rawRead ?? DDCInputReadResult(),
-                        calibratedCodes: existing?.calibratedCodes ?? [:]
-                    )
-                    self.showBanner("已发送信号源切换：\(displayName) → \(source.label)", isError: false)
-                } else {
-                    self.showBanner("「\(displayName)」切换至 \(source.label) 失败，可点击 ⚙︎ 调整协议或端口编码。", isError: true)
+                // token 字典只覆盖、不删除：完成回调也需要据此判断自己是否已被新操作取代
+                let isCurrentSwitch = (self.activeInputSwitchTokens[resolvedIndex] == switchToken)
+                // 仅本次操作仍是当前操作时才清理进行中标记
+                if isCurrentSwitch {
+                    self.switchingInputs.removeValue(forKey: resolvedIndex)
                 }
+                // 「用户最后一次明确选择的端口」是操作事实，按显示器 UUID 保存，
+                // 不受探测轮次失效影响（普通刷新不会让记录消失）；
+                // 但旧成功回调晚到时不得覆盖更新的成功操作（按序号单调判断）
+                if ok, InputProbeWriteGuard.shouldRecord(
+                    captured: operationSeq,
+                    lastRecorded: self.lastRecordedSwitchSequence[displayUUID]
+                ) {
+                    self.lastSelectedInputs[displayUUID] = source
+                    self.lastRecordedSwitchSequence[displayUUID] = operationSeq
+                }
+                // 操作反馈只由当前有效操作给出，避免旧回调覆盖新操作的「正在切换」提示
+                if isCurrentSwitch {
+                    if ok {
+                        self.showBanner("已发送信号源切换：\(displayName) → \(source.label)", isError: false)
+                    } else {
+                        self.showBanner("「\(displayName)」切换至 \(source.label) 失败，可点击 ⚙︎ 调整协议或端口编码。", isError: true)
+                    }
+                }
+                // 只有写入 UI 状态才需要轮次 + 端点归属校验
+                guard ok,
+                      isCurrentSwitch,
+                      InputProbeWriteGuard.canApplyInputOperation(
+                        capturedTopologyVersion: topologyVersion,
+                        currentTopologyVersion: self.inputTopologyVersion,
+                        capturedSequence: operationSeq,
+                        currentSequence: self.latestInputOperationSequence[displayUUID],
+                        endpointIndex: resolvedIndex,
+                        displayUUID: displayUUID,
+                        currentMapping: self.displayToDDCIndex
+                      ) else { return }
+                let existing = self.inputStatuses[resolvedIndex]
+                // 乐观更新：刚发送切换指令，尚未经硬件回读确认，不得标记为已确认；
+                // rawRead 置空以免残留切换前的旧硬件读数误导「硬件读出」展示
+                self.inputStatuses[resolvedIndex] = DisplayInputStatus(
+                    activeSource: source,
+                    rawRead: DDCInputReadResult(),
+                    calibratedCodes: existing?.calibratedCodes ?? [:],
+                    isHardwareConfirmed: false
+                )
             }
 
             guard ok else { return }
             try? await Task.sleep(nanoseconds: 1_500_000_000)
             let updatedStatus = audioMgr.readDisplayInputStatus(endpointIndex: resolvedIndex, displayUUID: displayUUID)
             await MainActor.run { [weak self] in
-                guard let self else { return }
+                // 完成回调只写状态，不碰 switchingInputs，避免清除复用同一索引的新操作
+                guard let self,
+                      self.activeInputSwitchTokens[resolvedIndex] == switchToken,
+                      InputProbeWriteGuard.canApplyInputOperation(
+                        capturedTopologyVersion: topologyVersion,
+                        currentTopologyVersion: self.inputTopologyVersion,
+                        capturedSequence: operationSeq,
+                        currentSequence: self.latestInputOperationSequence[displayUUID],
+                        endpointIndex: resolvedIndex,
+                        displayUUID: displayUUID,
+                        currentMapping: self.displayToDDCIndex
+                      ) else { return }
                 let currentIdx = self.displayToDDCIndex[displayUUID] ?? resolvedIndex
                 if updatedStatus.activeSource != nil {
                     self.inputStatuses[currentIdx] = updatedStatus
                 } else {
-                    // 对 0xF4 只写不回读或 0x60 返回 0x00 的 LG 显示器，保留刚刚选中的端口高亮，仅更新底层 rawRead
-                    self.inputStatuses[currentIdx] = DisplayInputStatus(
-                        activeSource: source,
+                    // 对 0xF4 只写不回读或 0x60 返回 0x00 的 LG 显示器，用「上次切换记录」标注（非硬件确认）
+                    self.inputStatuses[currentIdx] = self.recordedInputStatus(
+                        for: displayUUID,
                         rawRead: updatedStatus.rawRead,
                         calibratedCodes: updatedStatus.calibratedCodes
                     )
@@ -780,26 +966,68 @@ final class AppViewModel: ObservableObject {
         endpointIndex: Int,
         displayName: String
     ) {
+        let latestDisplays = displayManager.listDisplays(includeBuiltin: true)
+        audioManager.updateKnownDisplays(latestDisplays)
+        let liveMapping = audioManager.matchAllDDCEndpoints(for: latestDisplays)
+        displayToDDCIndex = liveMapping
+        // 校准同样会按端点读取硬件码并绑定到该屏；旧索引被别的屏复用时不得下发
+        guard let resolvedIndex = InputProbeWriteGuard.resolveCommandTarget(
+            displayUUID: displayUUID,
+            currentMapping: liveMapping
+        ) else {
+            showBanner("「\(displayName)」已不在当前显示器拓扑中，已取消校准以避免读到另一台屏的硬件码。", isError: true)
+            return
+        }
         showBanner("正在读取「\(displayName)」当前端口硬件码…", isError: false, autoClear: false)
         let audioMgr = audioManager
+        let topologyVersion = inputTopologyVersion
+        let operationSeq = beginInputOperation(for: displayUUID)
 
         Task.detached(priority: .userInitiated) {
             let code = audioMgr.calibrateCurrentInputSource(
                 as: source,
-                endpointIndex: endpointIndex,
+                endpointIndex: resolvedIndex,
                 displayUUID: displayUUID
             )
-            let refreshed = audioMgr.cachedDisplayInputStatus(endpointIndex: endpointIndex, displayUUID: displayUUID)
+            let refreshed = audioMgr.cachedDisplayInputStatus(endpointIndex: resolvedIndex, displayUUID: displayUUID)
             await MainActor.run { [weak self] in
                 guard let self else { return }
-                let targetIdx = self.displayToDDCIndex[displayUUID] ?? endpointIndex
-                if let refreshed {
-                    self.inputStatuses[targetIdx] = refreshed
+                // 校准成功是用户明确指定当前亮屏端口的操作事实，按 UUID 记录，不受轮次影响；
+                // 同样只接受比上次成功记录更新的操作，避免与切换互相乱序覆盖
+                if code != nil, InputProbeWriteGuard.shouldRecord(
+                    captured: operationSeq,
+                    lastRecorded: self.lastRecordedSwitchSequence[displayUUID]
+                ) {
+                    self.lastSelectedInputs[displayUUID] = source
+                    self.lastRecordedSwitchSequence[displayUUID] = operationSeq
                 }
+                // 反馈始终显示
                 if let code {
                     self.showBanner("校准成功：「\(displayName)」的 \(source.label) 已绑定为 \(code.hexSummary)", isError: false)
                 } else {
                     self.showBanner("此屏未公开当前端口回读码（如 LG 0xF4 只写固件），可在 ⚙︎ →「手动指定端口硬件码」中直接选择。", isError: true)
+                }
+                guard InputProbeWriteGuard.canApplyInputOperation(
+                    capturedTopologyVersion: topologyVersion,
+                    currentTopologyVersion: self.inputTopologyVersion,
+                    capturedSequence: operationSeq,
+                    currentSequence: self.latestInputOperationSequence[displayUUID],
+                    endpointIndex: resolvedIndex,
+                    displayUUID: displayUUID,
+                    currentMapping: self.displayToDDCIndex
+                ) else { return }
+                let targetIdx = self.displayToDDCIndex[displayUUID] ?? resolvedIndex
+                if code != nil {
+                    // 校准成功即一次有效实时回读，可沿用该次确认结果
+                    if let refreshed {
+                        self.inputStatuses[targetIdx] = refreshed
+                    }
+                } else {
+                    // 校准失败时 refreshed 只是旧缓存，不得沿用其中过期的「已确认」
+                    self.inputStatuses[targetIdx] = self.recordedInputStatus(
+                        for: displayUUID,
+                        calibratedCodes: refreshed?.calibratedCodes ?? [:]
+                    )
                 }
             }
         }
@@ -815,7 +1043,11 @@ final class AppViewModel: ObservableObject {
         audioManager.setManualInputCode(code, for: source, endpointIndex: endpointIndex, displayUUID: displayUUID)
         let targetIdx = displayToDDCIndex[displayUUID] ?? endpointIndex
         if let refreshed = audioManager.cachedDisplayInputStatus(endpointIndex: targetIdx, displayUUID: displayUUID) {
-            inputStatuses[targetIdx] = refreshed
+            // 手动绑定只改编码映射，缓存里的端口值可能已过期，按「上次记录」重建
+            inputStatuses[targetIdx] = recordedInputStatus(
+                for: displayUUID,
+                calibratedCodes: refreshed.calibratedCodes
+            )
         }
         if let code {
             showBanner("已将「\(displayName)」的 \(source.label) 手动绑定为 \(code.hexSummary)", isError: false)

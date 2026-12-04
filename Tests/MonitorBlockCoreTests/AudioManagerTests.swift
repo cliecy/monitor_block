@@ -933,4 +933,244 @@ struct AudioManagerTests {
         #expect(ddc.setInputCalls.last?.index == 0)
         #expect(ddc.setInputCalls.last?.hint.isLG == true)
     }
+
+    @Test("输入口标注 provenance：硬件实时回读才可标为已确认，缓存与校准记录不得冒充实时状态")
+    func inputStatusHardwareConfirmationProvenance() throws {
+        let ddc = MockDDCBackend()
+        ddc.endpoints = [
+            DDCDisplayEndpoint(index: 0, name: "LG HDR 4K", serialNumber: "SN-LG-PORT")
+        ]
+        ddc.hardwareInputs = [
+            0: DDCInputReadResult(standardValue: 0x11, lgAltValue: nil)
+        ]
+        let manager = AudioManager(
+            audioBackend: MockAudioBackend(),
+            ddcBackend: ddc,
+            softwareVolume: MockSoftwareVolumeBackend(),
+            store: InMemoryStateStore()
+        )
+
+        // 1. 刚刚完成的硬件回读解析出 HDMI 1 → 必须标为「已硬件确认」
+        let fresh = manager.readDisplayInputStatus(endpointIndex: 0)
+        #expect(fresh.activeSource == .hdmi1)
+        #expect(fresh.isHardwareConfirmed == true)
+
+        // 2. 手动绑定硬件码仅基于缓存 rawRead 重建状态 → 值可保留但不得标为实时确认
+        manager.setManualInputCode(
+            DDCInputCode(dataAddress: 0x51, vcpCode: 0x60, value: 0x11),
+            for: .hdmi1,
+            endpointIndex: 0
+        )
+        let afterManual = try #require(manager.cachedDisplayInputStatus(endpointIndex: 0))
+        #expect(afterManual.activeSource == .hdmi1)
+        #expect(afterManual.isHardwareConfirmed == false)
+
+        // 3. 显示器不再回读有效端口码（模拟 LG 0xF4 只写固件 / 0x60 返回占位 0x00）
+        ddc.hardwareInputs = [0: DDCInputReadResult(standardValue: 0x00, lgAltValue: nil)]
+        let unreadable = manager.readDisplayInputStatus(endpointIndex: 0)
+        #expect(unreadable.activeSource == nil)
+        #expect(unreadable.isHardwareConfirmed == false)
+
+        // 4. AppViewModel 回退拼接的「上次记录 + 新的空回读」状态必须仍是未确认（构造点显式传 false）
+        let carried = DisplayInputStatus(
+            activeSource: unreadable.activeSource ?? fresh.activeSource,
+            rawRead: unreadable.rawRead,
+            calibratedCodes: unreadable.calibratedCodes
+        )
+        #expect(carried.activeSource == .hdmi1)
+        #expect(carried.isHardwareConfirmed == false)
+
+        // 5. 校准当前端口本身是一次实时硬件回读 → 校准后的状态应标为已确认
+        ddc.hardwareInputs = [0: DDCInputReadResult(standardValue: 0x11, lgAltValue: nil)]
+        let calibratedCode = try #require(manager.calibrateCurrentInputSource(as: .hdmi1, endpointIndex: 0))
+        #expect(calibratedCode == DDCInputCode(dataAddress: 0x51, vcpCode: 0x60, value: 0x11))
+        let afterCalibration = try #require(manager.cachedDisplayInputStatus(endpointIndex: 0))
+        #expect(afterCalibration.activeSource == .hdmi1)
+        #expect(afterCalibration.isHardwareConfirmed == true)
+    }
+
+    @Test("回读失败时从该屏切换记录取值：过期回读不得降级冒充「上次记录」，无记录则隐藏")
+    func staleHardwareReadMustNotBecomeRecordedSource() {
+        let codes: [DisplayInputSource: DDCInputCode] = [
+            .hdmi1: DDCInputCode(dataAddress: 0x51, vcpCode: 0x60, value: 0x11)
+        ]
+        let thisRoundRead = DDCInputReadResult(standardValue: 0x00, lgAltValue: nil)
+
+        // 场景：上次硬件回读确认是 DP 1，但用户之后明确切换到 HDMI 1；本轮回读失败
+        let staleConfirmed = DisplayInputStatus(
+            activeSource: .displayPort1,
+            rawRead: DDCInputReadResult(standardValue: 0x0F, lgAltValue: nil),
+            calibratedCodes: codes,
+            isHardwareConfirmed: true
+        )
+        #expect(staleConfirmed.activeSource == .displayPort1)
+        #expect(staleConfirmed.isHardwareConfirmed == true)
+
+        let recorded = DisplayInputStatus.recorded(
+            selectedSource: .hdmi1,
+            rawRead: thisRoundRead,
+            calibratedCodes: staleConfirmed.calibratedCodes
+        )
+        #expect(recorded.activeSource == .hdmi1)          // 取切换记录，不是过期的 DP 1
+        #expect(recorded.isHardwareConfirmed == false)     // 未经本轮硬件确认
+        #expect(recorded.rawRead == thisRoundRead)         // 本轮诊断读数保留
+        #expect(recorded.calibratedCodes == codes)         // 校准码不丢
+
+        // 用户从未在该屏选择过端口：回读失败后必须隐藏，而不是继续显示旧的 DP 1
+        let noRecord = DisplayInputStatus.recorded(
+            selectedSource: nil,
+            rawRead: thisRoundRead,
+            calibratedCodes: codes
+        )
+        #expect(noRecord.activeSource == nil)
+        #expect(noRecord.isHardwareConfirmed == false)
+
+        // 成功回读依旧标为已确认（三态互不混淆）
+        let confirmed = DisplayInputStatus(
+            activeSource: .displayPort1,
+            rawRead: DDCInputReadResult(standardValue: 0x0F, lgAltValue: nil),
+            calibratedCodes: codes,
+            isHardwareConfirmed: true
+        )
+        #expect(confirmed.activeSource == .displayPort1)
+        #expect(confirmed.isHardwareConfirmed == true)
+    }
+
+    @Test("异步回读写入前核对端点归属：重连导致 dispext 索引复用时禁止写串屏")
+    func inputProbeWriteGuardRejectsReusedEndpointIndex() {
+        let left = "uuid-left"
+        let right = "uuid-right"
+        let before: [String: Int] = [left: 0, right: 1]
+
+        // 探测发起时 EP#0 属于左屏：正常写入允许
+        #expect(InputProbeWriteGuard.canWrite(endpointIndex: 0, displayUUID: left, currentMapping: before) == true)
+
+        // 重连后 EP#0 被复用给右屏、左屏移到 EP#1：旧任务不得再写 EP#0
+        let after: [String: Int] = [left: 1, right: 0]
+        #expect(InputProbeWriteGuard.canWrite(endpointIndex: 0, displayUUID: left, currentMapping: after) == false)
+        #expect(InputProbeWriteGuard.canWrite(endpointIndex: 1, displayUUID: left, currentMapping: after) == true)
+
+        // 显示器已拔出、映射中查不到旧 UUID：禁止写入
+        let unplugged: [String: Int] = [right: 0]
+        #expect(InputProbeWriteGuard.canWrite(endpointIndex: 0, displayUUID: left, currentMapping: unplugged) == false)
+
+        // 没有显示器 UUID 可供核对时一律不写（宁可隐藏标注，也不冒险串屏）
+        #expect(InputProbeWriteGuard.canWrite(endpointIndex: 0, displayUUID: nil, currentMapping: before) == false)
+        #expect(InputProbeWriteGuard.canWrite(endpointIndex: 0, displayUUID: "", currentMapping: before) == false)
+    }
+
+    @Test("反序完成：旧切换/旧重读后返回不得覆盖新记录与新结果")
+    func outOfOrderInputOperationsAreRejected() {
+        // 场景：同屏先切 HDMI 1（序号 1），再切 DP 1（序号 2）；DP 先成功，HDMI 回调最后返回
+        let hdmiSeq: UInt64 = 1
+        let dpSeq: UInt64 = 2
+        let key = "uuid-left"
+
+        var latest: [String: UInt64] = [key: hdmiSeq]
+        var lastRecorded: [String: UInt64] = [:]
+        var recordedSource: DisplayInputSource?
+
+        // DP（序号 2）先发起并先成功
+        latest[key] = dpSeq
+        #expect(InputProbeWriteGuard.isLatest(captured: dpSeq, current: latest[key]) == true)
+        if InputProbeWriteGuard.shouldRecord(captured: dpSeq, lastRecorded: lastRecorded[key]) {
+            recordedSource = .displayPort1
+            lastRecorded[key] = dpSeq
+        }
+        #expect(recordedSource == .displayPort1)
+
+        // HDMI（序号 1）回调最后返回：既不是最新请求，也不比上次成功记录更新
+        #expect(InputProbeWriteGuard.isLatest(captured: hdmiSeq, current: latest[key]) == false)
+        #expect(InputProbeWriteGuard.shouldRecord(captured: hdmiSeq, lastRecorded: lastRecorded[key]) == false)
+        // 最终记录仍是 DP 1，未被旧的 HDMI 覆盖
+        #expect(recordedSource == .displayPort1)
+
+        // 普通刷新不推进操作序号：单个成功操作仍可保存记录
+        let afterRefresh: UInt64? = lastRecorded[key]
+        let laterSwitch: UInt64 = 3
+        #expect(InputProbeWriteGuard.shouldRecord(captured: laterSwitch, lastRecorded: afterRefresh) == true)
+
+        // 同一屏两次单屏重读并发：只有后发起的那次可写结果
+        let firstRead: UInt64 = 4
+        let secondRead: UInt64 = 5
+        latest[key] = firstRead
+        #expect(InputProbeWriteGuard.isLatest(captured: firstRead, current: latest[key]) == true)
+        latest[key] = secondRead
+        #expect(InputProbeWriteGuard.isLatest(captured: firstRead, current: latest[key]) == false)
+        #expect(InputProbeWriteGuard.isLatest(captured: secondRead, current: latest[key]) == true)
+
+        // 从未发起过操作的屏不允许被旧回调写入
+        #expect(InputProbeWriteGuard.isLatest(captured: 1, current: nil) == false)
+    }
+
+    @Test("跨屏乱序：右屏切换推进自己的序号，不影响中屏成功回调更新")
+    func crossDisplaySwitchCallbacksRemainIndependent() {
+        let mid = "uuid-mid"
+        let right = "uuid-right"
+        let mapping = [mid: 0, right: 1]
+        let topology: UInt64 = 7 // 两次切换期间拓扑未变
+
+        // 中屏先发起切换（序号 11），右屏随后发起（序号 12）；各自只更新本屏序号
+        var latest: [String: UInt64] = [mid: 11]
+        latest[right] = 12
+
+        // 中屏成功回调最后返回：拓扑版本一致、中屏序号仍是本屏最新、端点归属一致 → 可写
+        #expect(InputProbeWriteGuard.canApplyInputOperation(
+            capturedTopologyVersion: topology,
+            currentTopologyVersion: topology,
+            capturedSequence: 11,
+            currentSequence: latest[mid],
+            endpointIndex: 0,
+            displayUUID: mid,
+            currentMapping: mapping
+        ) == true)
+
+        // 右屏同样可写
+        #expect(InputProbeWriteGuard.canApplyInputOperation(
+            capturedTopologyVersion: topology,
+            currentTopologyVersion: topology,
+            capturedSequence: 12,
+            currentSequence: latest[right],
+            endpointIndex: 1,
+            displayUUID: right,
+            currentMapping: mapping
+        ) == true)
+
+        // 若期间发生重连（拓扑版本推进），两个旧回调都应作废
+        #expect(InputProbeWriteGuard.canApplyInputOperation(
+            capturedTopologyVersion: topology,
+            currentTopologyVersion: topology + 1,
+            capturedSequence: 11,
+            currentSequence: latest[mid],
+            endpointIndex: 0,
+            displayUUID: mid,
+            currentMapping: mapping
+        ) == false)
+    }
+
+    @Test("下发前准入：重连后旧端点索引被另一台屏复用时禁止发出切换命令")
+    func switchCommandIsBlockedWhenEndpointIndexReused() {
+        let mid = "uuid-mid"
+        let right = "uuid-right"
+
+        // 切换发起时：中屏 -> EP#0，右屏 -> EP#1
+        let before = [mid: 0, right: 1]
+        #expect(InputProbeWriteGuard.resolveCommandTarget(displayUUID: mid, currentMapping: before) == 0)
+
+        // 重连后中屏不在拓扑里，EP#0 已被右屏复用；调用方仍持有中屏旧索引 0
+        let after = [right: 0]
+        #expect(InputProbeWriteGuard.resolveCommandTarget(displayUUID: mid, currentMapping: after) == nil)
+        #expect(InputProbeWriteGuard.canWrite(endpointIndex: 0, displayUUID: mid, currentMapping: after) == false)
+
+        // 异常映射：两台屏指向同一端点，一律拒绝下发
+        let conflict = [mid: 0, right: 0]
+        #expect(InputProbeWriteGuard.resolveCommandTarget(displayUUID: mid, currentMapping: conflict) == nil)
+
+        // 索引漂移但仍归属目标屏：允许，并返回新索引而非调用方的旧索引
+        let shifted = [mid: 1, right: 0]
+        #expect(InputProbeWriteGuard.resolveCommandTarget(displayUUID: mid, currentMapping: shifted) == 1)
+
+        // 缺 UUID 时不允许下发
+        #expect(InputProbeWriteGuard.resolveCommandTarget(displayUUID: nil, currentMapping: before) == nil)
+    }
 }

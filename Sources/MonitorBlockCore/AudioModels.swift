@@ -449,15 +449,38 @@ public struct DisplayInputStatus: Equatable, Sendable {
     public let activeSource: DisplayInputSource?
     public let rawRead: DDCInputReadResult
     public let calibratedCodes: [DisplayInputSource: DDCInputCode]
+    /// `activeSource` 是否由「构造该状态时刚刚执行的 DDC/CI 硬件回读」直接解析得出。
+    /// 为 false 时表示该值仅来自缓存、上次切换操作或校准记录的推断，绝不代表显示器此刻的实时输入口。
+    /// UI 必须依据此标记区分「已硬件确认」与「上次记录」两种标注，避免把历史记录冒充为当前端口。
+    public let isHardwareConfirmed: Bool
 
     public init(
         activeSource: DisplayInputSource?,
         rawRead: DDCInputReadResult,
-        calibratedCodes: [DisplayInputSource: DDCInputCode] = [:]
+        calibratedCodes: [DisplayInputSource: DDCInputCode] = [:],
+        isHardwareConfirmed: Bool = false
     ) {
         self.activeSource = activeSource
         self.rawRead = rawRead
         self.calibratedCodes = calibratedCodes
+        self.isHardwareConfirmed = isHardwareConfirmed
+    }
+
+    /// 回读失败 / 刷新重建 / DDC 不可达 / 重连后，依据「该显示器上次由用户明确切换或校准的端口」构造状态。
+    /// 这里刻意不接收旧状态的 `activeSource`：上一次的硬件回读结果（哪怕是刚确认过的 DP）
+    /// 已经过期，不能降级冒充「上次记录」；若用户从未在该屏上选择过端口，就返回 nil 让 UI 隐藏标注。
+    /// `rawRead` 仅用于保留本轮回读的诊断信息（如 0x60=0x00），不参与端口推断。
+    public static func recorded(
+        selectedSource: DisplayInputSource?,
+        rawRead: DDCInputReadResult = DDCInputReadResult(),
+        calibratedCodes: [DisplayInputSource: DDCInputCode] = [:]
+    ) -> DisplayInputStatus {
+        DisplayInputStatus(
+            activeSource: selectedSource,
+            rawRead: rawRead,
+            calibratedCodes: calibratedCodes,
+            isHardwareConfirmed: false
+        )
     }
 }
 

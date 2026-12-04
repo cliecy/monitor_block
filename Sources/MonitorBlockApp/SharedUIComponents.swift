@@ -250,6 +250,7 @@ struct InputSourceControlStrip: View {
     var body: some View {
         let status = viewModel.inputStatuses[endpointIndex]
         let activeSource = status?.activeSource
+        let isConfirmed = status?.isHardwareConfirmed ?? false
         let switchingTarget = viewModel.switchingInputs[endpointIndex]
         let visibleSources = supportedSources.isEmpty ? DisplayInputSource.allCases : supportedSources
         let perDisplayProtocol = viewModel.displayInputProtocols[displayUUID]
@@ -287,18 +288,40 @@ struct InputSourceControlStrip: View {
                         }
                         .frame(maxWidth: .infinity)
                         .frame(height: 24)
-                        .foregroundColor(isSelected ? .white : .primary)
+                        .foregroundColor(
+                            isSwitchingThis ? .white
+                            : (isSelected && isConfirmed ? .white : (isSelected ? .accentColor : .primary))
+                        )
                         .background(
                             RoundedRectangle(cornerRadius: 5.5)
-                                .fill(isSelected ? Color.accentColor : Color.primary.opacity(0.055))
+                                .fill(
+                                    isSwitchingThis ? Color.accentColor
+                                    : (isSelected
+                                       ? (isConfirmed ? Color.accentColor : Color.accentColor.opacity(0.16))
+                                       : Color.primary.opacity(0.055))
+                                )
+                        )
+                        .overlay(
+                            // 当前口未经硬件实时确认时，仅以虚线描边示意，与实心理铺高亮区分
+                            RoundedRectangle(cornerRadius: 5.5)
+                                .stroke(Color.accentColor.opacity(0.6), style: StrokeStyle(lineWidth: 1, dash: [3, 2]))
+                                .opacity((isSelected && !isConfirmed && !isSwitchingThis) ? 1 : 0)
                         )
                     }
                     .buttonStyle(.plain)
                     .disabled(switchingTarget != nil)
+                    .help(helpText(for: source, isSelected: isSelected, isConfirmed: isConfirmed, isSwitching: isSwitchingThis))
                 }
             }
 
             Menu {
+                if let activeSource {
+                    Text(
+                        isConfirmed
+                            ? "当前标注：显示器输入口 \(activeSource.label)（硬件实时回读确认）"
+                            : "当前标注：显示器输入口 \(activeSource.label)（上次记录，未经硬件确认）"
+                    )
+                }
                 Text("硬件读出：\(status?.rawRead.rawSummary ?? "读取中…")")
 
                 Divider()
@@ -427,6 +450,24 @@ struct InputSourceControlStrip: View {
             .help("查看硬件输入码、校准 USB-C 等端口编码或切换协议模式")
         }
     }
+
+    private func helpText(
+        for source: DisplayInputSource,
+        isSelected: Bool,
+        isConfirmed: Bool,
+        isSwitching: Bool
+    ) -> String {
+        if isSwitching {
+            return "正在将此显示器的输入口切换为 \(source.label)…"
+        }
+        var text = "将此显示器的机身输入口切换为 \(source.label)"
+        if isSelected {
+            text += isConfirmed
+                ? "（当前输入口，已由 DDC/CI 硬件回读确认）"
+                : "（当前标注基于上次切换/校准记录，未经硬件实时确认）"
+        }
+        return text
+    }
 }
 
 // MARK: - Unified Display Control Card (Compact Popover + Expanded Desktop Mode)
@@ -482,10 +523,20 @@ struct DisplayControlCard: View {
                             if case .mirrored(_, _, let masterName) = display.usageMode {
                                 Text("· 镜像「\(masterName)」")
                                     .foregroundColor(.purple)
-                            } else if isEnabled, let idx = ddcIndex,
-                                      let activeSrc = viewModel.inputStatuses[idx]?.activeSource {
-                                Text("· 当前 \(activeSrc.label)")
-                                    .foregroundColor(.accentColor)
+                            } else if isEnabled, let idx = ddcIndex, caps?.isReachable != false,
+                                      let status = viewModel.inputStatuses[idx],
+                                      let activeSrc = status.activeSource {
+                                // 标注的是「显示器机身输入口」（非 Mac 侧接口）；
+                                // 缓存/上次切换记录一律标注「上次记录」，绝不冒充硬件实时确认
+                                if status.isHardwareConfirmed {
+                                    Text("· 显示器输入口 \(activeSrc.label)")
+                                        .foregroundColor(.accentColor)
+                                        .help("此输入口由显示器 DDC/CI 硬件实时回读确认（是显示器机身上的接口，非 Mac 侧接口）")
+                                } else {
+                                    Text("· 显示器输入口 \(activeSrc.label)（上次记录）")
+                                        .foregroundColor(.secondary)
+                                        .help("此显示器未实时回读当前输入口，以上次切换/校准记录推断，仅供参考")
+                                }
                             }
                         }
                         .font(.system(size: 11))
