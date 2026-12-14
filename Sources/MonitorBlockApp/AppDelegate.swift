@@ -18,6 +18,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var mainWindowController: MainAppWindowController?
     private var wakeObserver: NSObjectProtocol?
     private var pendingRefreshWorkItem: DispatchWorkItem?
+    private var lastStatusPresentation: StatusBarPresentation?
 
     private var autoRestoreOnQuit: Bool {
         get {
@@ -168,35 +169,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func updateStatusIcon() {
         guard let button = statusItem.button else { return }
-        let displays = displayManager.listDisplays(includeBuiltin: true)
-        let externals = displays.filter { !$0.isBuiltin }
-        let enabledCount = displays.filter(\.isEnabledForDisplay).count
-        let mirroredCount = displays.filter { $0.usageMode.isMirrored }.count
+        let presentation = StatusBarPresentation(displays: displayManager.listDisplays(includeBuiltin: true))
+        // 只在内容变化时写回：重复赋值 toolTip/image 会重建 tooltip 跟踪区并触发状态项重新布局，
+        // 若发生在系统 tooltip 显示期间会让 tooltip 窗口失去关闭时机而残留在屏幕上。
+        guard presentation != lastStatusPresentation else { return }
+        lastStatusPresentation = presentation
 
-        let symbolName: String
-        let tooltip: String
-
-        if externals.isEmpty {
-            symbolName = "laptopcomputer"
-            tooltip = "MonitorBlock：仅内置显示器"
-        } else if mirroredCount > 0 {
-            symbolName = "rectangle.on.rectangle"
-            tooltip = "MonitorBlock：多屏镜像中（\(enabledCount) 块活跃）"
-        } else if enabledCount > 1 {
-            symbolName = "display.2"
-            tooltip = "MonitorBlock：多屏拓展中（\(enabledCount) 块活跃）"
-        } else if externals.contains(where: \.isEnabledForDisplay) {
-            symbolName = "display"
-            tooltip = "MonitorBlock：仅外接显示器使用中（内置屏已停用）"
-        } else {
-            symbolName = "laptopcomputer"
-            tooltip = "MonitorBlock：外接显示器已停用"
-        }
-
-        let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "MonitorBlock")
+        let image = NSImage(systemSymbolName: presentation.symbolName, accessibilityDescription: "MonitorBlock")
         image?.isTemplate = true
         button.image = image
-        button.toolTip = tooltip
+        button.toolTip = presentation.tooltip
     }
 
     // MARK: - Main Desktop Window & Prompts
