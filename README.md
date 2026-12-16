@@ -39,3 +39,7 @@ open build/MonitorBlock.app
 
 由于本工具严格使用 `kCGConfigureForSession`：
 - 如果遇到任何显示状态异常，**重新拔插显示器线缆**或**注销/重启 macOS**即可恢复默认显示状态，无需修改任何系统文件。
+
+## License
+
+本项目基于 [MIT License](LICENSE) 开源。 / Released under the [MIT License](LICENSE).

@@ -4,6 +4,8 @@ on:
   push:
     branches: [ main ]
     tags: [ "v*" ]
+  pull_request:
+    branches: [ main ]
   workflow_dispatch:
 
 permissions:
@@ -36,6 +38,7 @@ jobs:
           ls -lh build/MonitorBlock-macos-arm64.zip
 
       - name: Upload build artifact
+        if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v4
         with:
           name: MonitorBlock-macos-arm64
