@@ -5,15 +5,17 @@ import MonitorBlockCore
 import SwiftUI
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate {
     private static let autoRestoreKey = "MonitorBlock.autoRestoreOnQuit"
+    /// 固定的状态项 autosaveName，菜单栏位置记在 "NSStatusItem Preferred Position MonitorBlockStatusItem"。
+    static let statusItemAutosaveName = "MonitorBlockStatusItem"
 
     private let displayManager = DisplayManager()
     private let audioManager = AudioManager()
     private let launchAtLogin = LaunchAtLoginManager()
 
     private var statusItem: NSStatusItem!
-    private let popover = NSPopover()
+    private var popover: MenuBarPanelController!
     private var appViewModel: AppViewModel!
     private var mainWindowController: MainAppWindowController?
     private var wakeObserver: NSObjectProtocol?
@@ -35,7 +37,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
 
+        // 旧版本未设 autosaveName，位置记在 Item-0；先迁移到新键再创建状态项，图标留在用户拖好的位置
+        StatusItemPositionMigration.migrate(defaults: .standard, to: Self.statusItemAutosaveName)
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem.autosaveName = Self.statusItemAutosaveName
         if let button = statusItem.button {
             button.target = self
             button.action = #selector(togglePopover(_:))
@@ -48,11 +53,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             launchAtLogin: launchAtLogin,
             autoRestoreOnQuit: autoRestoreOnQuit,
             onOpenMainWindow: { [weak self] section in
-                self?.popover.performClose(nil)
+                self?.popover.close()
                 self?.openMainWindow(section: section)
             },
             onPromptSavePreset: { [weak self] in
-                self?.popover.performClose(nil)
+                self?.popover.close()
                 self?.promptSaveCurrentPreset()
             },
             onToggleAutoRestore: { [weak self] in
@@ -68,12 +73,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
         )
 
-        popover.behavior = .transient
-        popover.animates = true
-        popover.delegate = self
-        popover.contentViewController = NSHostingController(
-            rootView: MenuBarPopoverView(viewModel: appViewModel)
-        )
+        let hostingController = NSHostingController(rootView: MenuBarPopoverView(viewModel: appViewModel))
+        hostingController.sizingOptions = [.preferredContentSize]
+        popover = MenuBarPanelController(contentViewController: hostingController)
+        popover.statusButtonWindow = statusItem.button?.window
 
         updateStatusIcon()
 
@@ -127,14 +130,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     // MARK: - Popover Toggle
 
     @objc private func togglePopover(_ sender: AnyObject?) {
-        guard let button = statusItem.button else { return }
+        guard statusItem.button != nil else { return }
         if popover.isShown {
-            popover.performClose(sender)
+            popover.close()
         } else {
             appViewModel.refresh(readHardwareDDC: true, autoRestoreValue: autoRestoreOnQuit)
             updateStatusIcon()
-            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-            popover.contentViewController?.view.window?.makeKey()
+            popover.statusButtonWindow = statusItem.button?.window
+            popover.show { [weak self] in
+                guard let button = self?.statusItem.button, let window = button.window else { return nil }
+                let rect = window.convertToScreen(button.convert(button.bounds, to: nil))
+                return (rect: rect, screen: window.screen)
+            }
         }
     }
 
