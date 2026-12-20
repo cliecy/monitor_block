@@ -20,6 +20,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Check tag matches app version (on tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          APP_VERSION="$(sed -n '/<key>CFBundleShortVersionString<\/key>/{n;s/.*<string>\(.*\)<\/string>.*/\1/p;}' scripts/bundle_app.sh)"
+          echo "tag=${GITHUB_REF_NAME} app=${APP_VERSION}"
+          if [ -z "${APP_VERSION}" ] || [ "v${APP_VERSION}" != "${GITHUB_REF_NAME}" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match CFBundleShortVersionString '${APP_VERSION}' in scripts/bundle_app.sh"
+            exit 1
+          fi
+
       - name: Show Swift version
         run: swift --version
 
@@ -34,11 +44,13 @@ jobs:
       - name: Package zip archive
         run: |
           ditto -c -k --sequesterRsrc --keepParent build/MonitorBlock.app build/MonitorBlock-macos-arm64.zip
-          shasum -a 256 build/MonitorBlock-macos-arm64.zip > build/MonitorBlock-macos-arm64.zip.sha256
-          ls -lh build/MonitorBlock-macos-arm64.zip
+          cd build
+          shasum -a 256 MonitorBlock-macos-arm64.zip > MonitorBlock-macos-arm64.zip.sha256
+          shasum -a 256 -c MonitorBlock-macos-arm64.zip.sha256
+          ls -lh MonitorBlock-macos-arm64.zip
 
       - name: Upload build artifact
-        if: github.event_name != 'pull_request'
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v4
         with:
           name: MonitorBlock-macos-arm64
@@ -56,4 +68,4 @@ jobs:
             build/MonitorBlock-macos-arm64.zip \
             build/MonitorBlock-macos-arm64.zip.sha256 \
             --title "MonitorBlock $TAG" \
-            --notes "Apple Silicon macOS 菜单栏工具 MonitorBlock $TAG。下载解压后将 MonitorBlock.app 拖入 /Applications 即可使用（首次打开如提示未知开发者，右键点击打开或在系统设置 -> 隐私与安全性中允许）。"
+            --notes "Apple Silicon macOS 菜单栏工具 MonitorBlock ${TAG}。下载解压后将 MonitorBlock.app 拖入 /Applications 即可使用（首次打开如提示未知开发者，右键点击打开或在系统设置 -> 隐私与安全性中允许）。"

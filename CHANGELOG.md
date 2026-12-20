@@ -7,12 +7,20 @@ v1.5.3 is the first release with hand-written release notes. The entries for v1.
 ## Unreleased
 
 ### 更新内容
+
+### What's new
+
+## v1.5.4 - 2026-12-20
+
+### 更新内容
 - 菜单栏弹出面板始终完整显示在菜单栏图标所在的屏幕内，不再溢出到相邻的显示器上。
 - 菜单栏图标的位置在重新启动后会被记住；升级时自动沿用原来的位置。
+- 发布附带的 `.sha256` 校验文件只记录文件名，在下载目录直接运行 `shasum -a 256 -c MonitorBlock-macos-arm64.zip.sha256` 即可校验。
 
 ### What's new
 - The menu bar panel now stays fully on the screen that holds the menu bar icon instead of spilling onto a neighbouring display.
 - The menu bar icon keeps its position across relaunches. Upgrading carries over the existing position automatically.
+- The release `.sha256` file now records only the file name, so `shasum -a 256 -c MonitorBlock-macos-arm64.zip.sha256` works in the download folder.
 
 ## v1.5.3 - 2026-12-16
 
