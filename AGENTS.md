@@ -50,11 +50,10 @@ To reproduce the release packaging step of CI without publishing anything:
 
 ```sh
 ditto -c -k --sequesterRsrc --keepParent build/MonitorBlock.app build/MonitorBlock-macos-arm64.zip
-shasum -a 256 build/MonitorBlock-macos-arm64.zip > build/MonitorBlock-macos-arm64.zip.sha256
-shasum -a 256 -c build/MonitorBlock-macos-arm64.zip.sha256
+(cd build && shasum -a 256 MonitorBlock-macos-arm64.zip > MonitorBlock-macos-arm64.zip.sha256 && shasum -a 256 -c MonitorBlock-macos-arm64.zip.sha256)
 ```
 
-These are the same commands CI runs, so the `.sha256` file records the path `build/MonitorBlock-macos-arm64.zip`, not the bare file name. That is also true of the published `.sha256` assets, which is why the release check below compares the hashes instead of running `shasum -c` in the download folder.
+These match what CI runs. The `.sha256` file records only the file name, so users can run `shasum -a 256 -c MonitorBlock-macos-arm64.zip.sha256` in their download folder. The `.sha256` assets of v1.5.3 and earlier record `build/MonitorBlock-macos-arm64.zip` instead; leave those assets as they are.
 
 There is no Swift linter or formatter configured in this repository; don't add one in an unrelated PR. Lint the script and the workflow when you touch them (both pass today):
 
@@ -69,7 +68,7 @@ Every PR needs `swift test` and `./scripts/bundle_app.sh` to pass locally. Put t
 
 ## CI
 
-`build-release.yml` runs on pull requests to `main`, on pushes to `main`, on pushes of `v*` tags and on manual dispatch. It runs `swift test`, `./scripts/bundle_app.sh`, and packages the zip and its `.sha256`. On pushes (not PRs) it uploads them as the `MonitorBlock-macos-arm64` artifact. On a `v*` tag it also runs `gh release create`. It is the PR check, named `Build macOS App (Apple Silicon)`.
+`build-release.yml` runs on pull requests to `main`, on pushes to `main`, on pushes of `v*` tags and on manual dispatch. It runs `swift test`, `./scripts/bundle_app.sh`, and packages the zip and its `.sha256`. On `v*` tags and manual runs it uploads them as the `MonitorBlock-macos-arm64` artifact; pushes to `main` and PRs only test and build. On a `v*` tag it first checks that the tag equals `v` plus `CFBundleShortVersionString` in `scripts/bundle_app.sh` and fails if not, and at the end it runs `gh release create`. It is the PR check, named `Build macOS App (Apple Silicon)`.
 
 ```sh
 gh pr checks <number>
@@ -85,7 +84,7 @@ If CI can't run because the Actions quota is used up, say so in the PR together 
 
 - The version lives only in `scripts/bundle_app.sh`, in the `Info.plist` heredoc. Bump `CFBundleShortVersionString` (for example `1.5.3` → `1.5.4`) and increment `CFBundleVersion` by one (for example `15` → `16`). Check that nothing else mentions the old version: `git grep -n "<old version>" -- ':!CHANGELOG.md'`.
 - Bug fixes get a patch release (`1.5.3` → `1.5.4`). New user-facing features get a minor release (`1.5.3` → `1.6.0`). Some old releases shipped features as patches; don't copy that. A major version, or anything that drops a macOS version or removes a feature, needs the owner's decision.
-- The tag is `v` plus `CFBundleShortVersionString`, for example `v1.5.4`. The tagged commit must contain that version in `scripts/bundle_app.sh`. Nothing checks this automatically.
+- The tag is `v` plus `CFBundleShortVersionString`, for example `v1.5.4`. The tagged commit must contain that version in `scripts/bundle_app.sh`. The workflow fails on a tag that doesn't match, before it publishes anything; check it yourself before tagging anyway.
 
 ### When to release
 
@@ -93,7 +92,7 @@ Release a small version as soon as merged changes are worth one, such as a user-
 
 ### How to release
 
-Pushing a `v*` tag publishes the release. The workflow builds, tests, packages, and creates the GitHub release `MonitorBlock vX.Y.Z` with two assets, `MonitorBlock-macos-arm64.zip` and `MonitorBlock-macos-arm64.zip.sha256`. Its generated notes contain only install text, and that text comes out garbled: the workflow writes `$TAG。`, so bash drops the tag and breaks the next character (see the v1.0.0 to v1.5.2 releases). So you always replace the notes by hand afterwards.
+Pushing a `v*` tag publishes the release. The workflow builds, tests, packages, and creates the GitHub release `MonitorBlock vX.Y.Z` with two assets, `MonitorBlock-macos-arm64.zip` and `MonitorBlock-macos-arm64.zip.sha256`. Its generated notes contain only the one-line install text, so you always replace the notes by hand afterwards. Write `${TAG}`, not `$TAG`, when a variable is followed by Chinese text in the workflow: before v1.5.4, `$TAG。` made the runner's bash drop the tag and garble the next character.
 
 1. Open a release PR from the latest `origin/main`, for example `release/vX.Y.Z`. In it, bump the version in `scripts/bundle_app.sh` and move the CHANGELOG `Unreleased` entries under a new `## vX.Y.Z - YYYY-MM-DD` heading, leaving an empty `Unreleased` section. Run `swift test` and `./scripts/bundle_app.sh`, check `plutil -extract CFBundleShortVersionString raw build/MonitorBlock.app/Contents/Info.plist`, and squash-merge the PR once its check is green.
 2. Tag the merge commit and push only that tag:
@@ -112,13 +111,13 @@ Pushing a `v*` tag publishes the release. The workflow builds, tests, packages, 
    ```sh
    gh release view vX.Y.Z --json name,isDraft,isPrerelease,assets,body
    mkdir -p /tmp/mb-release && gh release download vX.Y.Z -D /tmp/mb-release --clobber
-   (cd /tmp/mb-release && [ "$(shasum -a 256 MonitorBlock-macos-arm64.zip | cut -d' ' -f1)" = "$(cut -d' ' -f1 MonitorBlock-macos-arm64.zip.sha256)" ] && echo checksum OK)
+   (cd /tmp/mb-release && shasum -a 256 -c MonitorBlock-macos-arm64.zip.sha256)
    (cd /tmp/mb-release && rm -rf MonitorBlock.app && ditto -x -k MonitorBlock-macos-arm64.zip . && plutil -extract CFBundleShortVersionString raw MonitorBlock.app/Contents/Info.plist)
    ```
 
    The release must be marked Latest, not a draft or prerelease, have both assets, show the right version inside the zip, and have the full notes.
 
-If Actions can't run at all, ask the owner before you publish a release by hand. If they agree, build on the tagged commit with the commands in "Build, test and lint", then run `gh release create vX.Y.Z build/MonitorBlock-macos-arm64.zip build/MonitorBlock-macos-arm64.zip.sha256 --title "MonitorBlock vX.Y.Z" --notes-file <notes.md>`. Keep the same asset names.
+If Actions can't run at all, ask the owner before you publish a release by hand. If they agree, build and package on the tagged commit with the commands in "Build, test and lint" (including the packaging commands), then run `gh release create vX.Y.Z build/MonitorBlock-macos-arm64.zip build/MonitorBlock-macos-arm64.zip.sha256 --title "MonitorBlock vX.Y.Z" --notes-file <notes.md>`. Keep the same asset names.
 
 ### Release notes
 
