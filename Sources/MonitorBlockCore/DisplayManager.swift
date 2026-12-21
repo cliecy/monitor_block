@@ -1,7 +1,9 @@
 import CoreGraphics
 import Foundation
+import OSLog
 
 public final class DisplayManager {
+    private static let recoveryLog = Logger(subsystem: "local.cliecy.MonitorBlock", category: "DisplayRecovery")
     private let backend: DisplayBackend
     private let store: StateStoreProtocol
     private var cache: [CGDirectDisplayID: CachedDisplayRecord]
@@ -203,8 +205,10 @@ public final class DisplayManager {
         }
 
         if !enabled {
-            let independentActive = allDisplays.filter(\.isIndependentActive)
-            if target.isIndependentActive && independentActive.count <= 1 {
+            let hasOtherDisplay = allDisplays.contains {
+                $0.id != id && $0.isIndependentActive && !$0.isVirtualPlaceholder
+            }
+            if target.isIndependentActive && !hasOtherDisplay {
                 throw MonitorBlockError.cannotDisableLastActiveDisplay
             }
 
@@ -363,12 +367,22 @@ public final class DisplayManager {
     /// 紧急安全兜底：如果所有外接屏都断开/不可用，且内置屏处于被停用状态，立即恢复内置屏防止黑屏锁死
     public func ensureBuiltinActiveIfNoExternalActive() {
         let allDisplays = listDisplays(includeBuiltin: true)
-        let enabledExternals = allDisplays.filter { !$0.isBuiltin && $0.isEnabledForDisplay }
-        guard enabledExternals.isEmpty else { return }
-
         let disabledBuiltins = allDisplays.filter { $0.isBuiltin && $0.usageMode == .disabled }
+        guard !disabledBuiltins.isEmpty else { return }
+
+        let externals = allDisplays.filter { !$0.isBuiltin && $0.isEnabledForDisplay }
+        for display in externals {
+            Self.recoveryLog.notice("External id=\(display.id) vendor=\(display.vendorID ?? 0) model=\(display.modelID ?? 0) placeholder=\(display.isVirtualPlaceholder)")
+        }
+        guard !externals.contains(where: { !$0.isVirtualPlaceholder }) else { return }
+
         for builtin in disabledBuiltins {
-            try? setDisplay(id: builtin.id, enabled: true)
+            do {
+                try setDisplay(id: builtin.id, enabled: true)
+                Self.recoveryLog.notice("Requested built-in display recovery id=\(builtin.id)")
+            } catch {
+                Self.recoveryLog.error("Built-in display recovery failed id=\(builtin.id): \(String(describing: error), privacy: .public)")
+            }
         }
     }
 

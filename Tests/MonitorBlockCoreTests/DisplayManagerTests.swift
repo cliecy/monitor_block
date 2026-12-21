@@ -279,6 +279,51 @@ struct DisplayManagerTests {
         #expect(backend.calls.count == 1)
     }
 
+    private func makeVirtualPlaceholder() -> RawDisplaySnapshot {
+        RawDisplaySnapshot(
+            id: 21, uuid: "virtual", vendorID: 0x756E6B6E, modelID: 0x76697274,
+            name: nil, isBuiltin: false, isActive: true, isOnline: true,
+            width: 1920, height: 1080, isMain: true
+        )
+    }
+
+    @Test("拔屏后仅剩系统虚拟主屏时从缓存恢复内置屏")
+    func recoverWhenOnlyVirtualPlaceholderRemains() throws {
+        let backend = MockDisplayBackend()
+        backend.hideDisplayWhenDisabled = true
+        backend.displays = [makeBuiltin(), makeExternal()]
+        let manager = DisplayManager(backend: backend, store: InMemoryStateStore())
+        try manager.setDisplay(id: 1, enabled: false)
+        backend.displays = [makeVirtualPlaceholder()]
+        manager.ensureBuiltinActiveIfNoExternalActive()
+        #expect(backend.calls.last == .init(displayID: 1, enabled: true, option: .forSession))
+    }
+
+    @Test("系统虚拟屏不能作为停用最后一块实体屏的依据")
+    func placeholderCannotReplaceLastDisplay() {
+        let backend = MockDisplayBackend()
+        backend.displays = [makeBuiltin(isMain: false), makeVirtualPlaceholder()]
+        let manager = DisplayManager(backend: backend, store: InMemoryStateStore())
+        #expect(throws: MonitorBlockError.cannotDisableLastActiveDisplay) {
+            try manager.setDisplay(id: 1, enabled: false)
+        }
+        #expect(backend.calls.isEmpty)
+    }
+
+    @Test("同为 1080p 的无名实体屏仍可独立使用")
+    func keepUnnamedPhysicalDisplay() throws {
+        let backend = MockDisplayBackend()
+        let external = RawDisplaySnapshot(
+            id: 2, uuid: "physical", name: nil, isBuiltin: false, isActive: true,
+            isOnline: true, width: 1920, height: 1080
+        )
+        backend.displays = [makeBuiltin(), external, makeVirtualPlaceholder()]
+        let manager = DisplayManager(backend: backend, store: InMemoryStateStore())
+        try manager.setDisplay(id: 1, enabled: false)
+        manager.ensureBuiltinActiveIfNoExternalActive()
+        #expect(backend.calls.count == 1)
+    }
+
     @Test("为两台同型号显示器设置独立自定义名称并持久化同步")
     func customNamingDistinguishesIdenticalMonitors() {
         let backend = MockDisplayBackend()

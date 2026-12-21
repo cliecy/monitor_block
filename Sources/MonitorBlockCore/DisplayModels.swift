@@ -109,6 +109,11 @@ public struct DisplayInfo: Equatable, Identifiable, Sendable {
         usageMode.isEnabled
     }
 
+    /// 拔掉所有实体屏后，WindowServer 可能只留下标识为 'unkn' / 'virt' 的虚拟主屏。
+    var isVirtualPlaceholder: Bool {
+        !isBuiltin && vendorID == 0x756E6B6E && modelID == 0x76697274
+    }
+
     public var isIndependentActive: Bool {
         usageMode == .main || usageMode == .extended
     }
