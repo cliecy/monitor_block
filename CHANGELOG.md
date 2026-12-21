@@ -7,8 +7,10 @@ v1.5.3 is the first release with hand-written release notes. The entries for v1.
 ## Unreleased
 
 ### 更新内容
+- 修复了停用内置屏后拔掉最后一台外接显示器时，音频输出切换可能导致内置屏未自动点亮的问题。
 
 ### What's new
+- Fixed a black screen that could occur when unplugging the last external display if an audio output change interrupted automatic recovery of the disabled built-in display.
 
 ## v1.5.4 - 2026-12-20
 
