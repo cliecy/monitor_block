@@ -7,13 +7,17 @@ v1.5.3 is the first release with hand-written release notes. The entries for v1.
 ## Unreleased
 
 ### 更新内容
-- 修复了停用内置屏后拔掉最后一台外接显示器时，系统虚拟屏或音频输出切换可能导致内置屏未自动点亮的问题。
 
+### What's new
+
+## v1.5.5 - 2026-12-21
+
+### 更新内容
+- 修复了停用内置屏后拔掉最后一台外接显示器时，系统虚拟屏或音频输出切换可能导致内置屏未自动点亮的问题。
 - macOS 发行版开始使用固定自签证书，后续更新沿用同一签名。应用未经 Apple 公证，从旧版升级时可能需要重新授权。
 
 ### What's new
 - Fixed a black screen that could occur when unplugging the last external display if a virtual display or an audio output change prevented the built-in display from turning back on.
-
 - macOS releases now use a consistent self-signed certificate across updates. Apple has not notarized the app. You may need to grant permissions again when upgrading from an earlier build.
 
 ## v1.5.4 - 2026-12-20
