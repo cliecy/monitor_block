@@ -19,7 +19,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var appViewModel: AppViewModel!
     private var mainWindowController: MainAppWindowController?
     private var wakeObserver: NSObjectProtocol?
-    private var pendingRefreshWorkItem: DispatchWorkItem?
+    private let refreshScheduler = DeviceRefreshScheduler()
     private var lastStatusPresentation: StatusBarPresentation?
 
     private var autoRestoreOnQuit: Bool {
@@ -87,14 +87,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         displayManager.startObservingReconfiguration { [weak self] in
             Task { @MainActor in
-                // 留足 1.1s 等待 HDMI / HDCP / 转接头链路握手完成后再探测 DDC，防止过早读写触发 0xE0114000
-                self?.scheduleRefresh(delay: 1.1, checkSafetyFallback: true, reprobeDDC: true)
+                self?.scheduleRefresh(.displayChange)
             }
         }
 
         audioManager.startObservingChanges { [weak self] in
             Task { @MainActor in
-                self?.scheduleRefresh(delay: 0.15, checkSafetyFallback: false, reprobeDDC: false)
+                self?.scheduleRefresh(.audioChange)
             }
         }
 
@@ -104,7 +103,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                self?.scheduleRefresh(delay: 1.3, checkSafetyFallback: true, reprobeDDC: true)
+                self?.scheduleRefresh(.wake)
             }
         }
     }
@@ -147,17 +146,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Refresh
 
-    private func scheduleRefresh(
-        delay: TimeInterval = 0.25,
-        checkSafetyFallback: Bool = false,
-        reprobeDDC: Bool = false
-    ) {
-        pendingRefreshWorkItem?.cancel()
-        let workItem = DispatchWorkItem { [weak self] in
+    private func scheduleRefresh(_ event: DeviceRefreshScheduler.Event) {
+        refreshScheduler.schedule(event, displayManager: displayManager) { [weak self] event in
             guard let self else { return }
-            if checkSafetyFallback {
-                self.displayManager.ensureBuiltinActiveIfNoExternalActive()
-            }
+            let reprobeDDC = event != .audioChange
             let latestDisplays = self.displayManager.listDisplays(includeBuiltin: true)
             self.audioManager.updateKnownDisplays(latestDisplays)
             self.updateStatusIcon()
@@ -170,8 +162,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 _ = self.audioManager.currentVolumeSnapshot(readHardwareDDC: false, activateSoftwareVolumeIfNeeded: false)
             }
         }
-        pendingRefreshWorkItem = workItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
     }
 
     private func updateStatusIcon() {
