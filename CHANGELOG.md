@@ -8,7 +8,11 @@ v1.5.3 is the first release with hand-written release notes. The entries for v1.
 
 ### 更新内容
 
+- macOS 发行版开始使用固定自签证书，后续更新沿用同一签名。应用未经 Apple 公证，从旧版升级时可能需要重新授权。
+
 ### What's new
+
+- macOS releases now use a consistent self-signed certificate across updates. Apple has not notarized the app. You may need to grant permissions again when upgrading from an earlier build.
 
 ## v1.5.4 - 2026-12-20
 

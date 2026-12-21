@@ -36,11 +36,20 @@ jobs:
       - name: Run unit tests
         run: swift test
 
+      - name: Import pinned macOS release identity
+        if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
+        env:
+          MACOS_RELEASE_P12: ${{ secrets.MACOS_RELEASE_P12 }}
+          MACOS_RELEASE_PASSWORD: ${{ secrets.MACOS_RELEASE_PASSWORD }}
+        run: bash "$GITHUB_WORKSPACE/.github/import-macos-key.sh"
       - name: Build and bundle MonitorBlock.app
         run: |
           chmod +x scripts/bundle_app.sh
           ./scripts/bundle_app.sh
 
+      - name: Remove temporary signing keychain
+        if: always() && env.RELEASE_KEYCHAIN != ''
+        run: security delete-keychain "$RELEASE_KEYCHAIN"
       - name: Package zip archive
         run: |
           ditto -c -k --sequesterRsrc --keepParent build/MonitorBlock.app build/MonitorBlock-macos-arm64.zip

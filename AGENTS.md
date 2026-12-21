@@ -125,7 +125,7 @@ Write the notes from the version's CHANGELOG section. Follow the format of the v
 
 1. The one-line install text in Chinese, as in v1.5.3, with the right version.
 2. `## 更新内容`, then `## What's new`: one bullet for each change a user can notice, saying what changed for them rather than how the code changed. Leave out internal refactors, CI and docs.
-3. `## 升级注意事项`, then `## Upgrade notes`. Always say that the app is ad-hoc signed and not notarized, so the first launch of a new version may need right-click → Open or System Settings → Privacy & Security, and macOS may ask again for the audio capture permission used by the software volume. Also mention migrated settings, changed defaults, removed features and macOS version requirements (the app needs macOS 13; software volume needs macOS 14.2).
+3. `## 升级注意事项`, then `## Upgrade notes`. Always say that the app is self-signed and not notarized, so the first launch of a new version may need right-click → Open or System Settings → Privacy & Security, and macOS may ask again for the audio capture permission used by the software volume. Also mention migrated settings, changed defaults, removed features and macOS version requirements (the app needs macOS 13; software volume needs macOS 14.2).
 4. The English install text, as in v1.5.3.
 
 ## CHANGELOG

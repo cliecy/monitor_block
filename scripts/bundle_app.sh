@@ -63,9 +63,12 @@ cat > "$CONTENTS_DIR/Info.plist" <<'EOF'
 </plist>
 EOF
 
-if command -v codesign >/dev/null 2>&1; then
-    echo "==> Applying ad-hoc code signature..."
-    codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
+# PRs and local builds can use ad-hoc signing. Release tags require the pinned key.
+if [[ ${GITHUB_REF:-} == refs/tags/v* ]]; then : "${MACOS_RELEASE_ID:?Missing release identity}"; fi
+codesign --force --timestamp=none --sign "${MACOS_RELEASE_ID:--}" "$APP_BUNDLE"
+codesign --verify --deep --strict "$APP_BUNDLE"
+if [[ -n ${MACOS_RELEASE_ID:-} ]]; then
+    codesign --verify -R="certificate leaf = H\"$MACOS_RELEASE_ID\"" "$APP_BUNDLE"
 fi
 
 echo "==> Done! Launch with:"
