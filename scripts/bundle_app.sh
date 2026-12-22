@@ -63,8 +63,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<'EOF'
 </plist>
 EOF
 
-# PRs and local builds can use ad-hoc signing. Release tags require the pinned key.
-if [[ ${GITHUB_REF:-} == refs/tags/v* ]]; then : "${MACOS_RELEASE_ID:?Missing release identity}"; fi
+# PRs and local builds use ad-hoc signing. release.yml requires the pinned key and checks the result.
 codesign --force --timestamp=none --sign "${MACOS_RELEASE_ID:--}" "$APP_BUNDLE"
 codesign --verify --deep --strict "$APP_BUNDLE"
 if [[ -n ${MACOS_RELEASE_ID:-} ]]; then

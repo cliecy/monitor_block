@@ -1,0 +1,56 @@
+name: CI
+
+# Runs on every pull request and every push to main. release.yml publishes a release commit only after
+# this workflow passed on it, so a push to main must never be cancelled or skipped.
+# The job names are required checks. Don't rename them.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  # A new push to a pull request replaces its older run. Every push to main gets its own group.
+  group: ${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number) || format('ci-{0}', github.run_id) }}
+  cancel-in-progress: true
+
+jobs:
+  tools:
+    name: Release tools
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Test the release and pull request scripts
+        run: python3 -B -m unittest discover -s Tests -v
+      - name: Lint the shell scripts
+        run: shellcheck scripts/*.sh .github/*.sh
+
+  build:
+    name: Build macOS App (Apple Silicon)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Show Swift version
+        run: swift --version
+
+      - name: Run unit tests
+        run: swift test
+
+      - name: Build and bundle MonitorBlock.app
+        run: ./scripts/bundle_app.sh
+
+      - name: Package zip archive
+        run: |
+          ditto -c -k --sequesterRsrc --keepParent build/MonitorBlock.app build/MonitorBlock-macos-arm64.zip
+          cd build
+          shasum -a 256 MonitorBlock-macos-arm64.zip > MonitorBlock-macos-arm64.zip.sha256
+          shasum -a 256 -c MonitorBlock-macos-arm64.zip.sha256
