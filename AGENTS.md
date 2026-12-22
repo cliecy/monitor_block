@@ -18,7 +18,7 @@ The owner's standing instructions are:
 - Never change `CFBundleIdentifier` in `scripts/bundle_app.sh`. User settings (`UserDefaults`), the menu bar icon position, launch-at-login and macOS permissions are all tied to it.
 - Never rename or move the release assets `MonitorBlock-macos-arm64.zip` and `MonitorBlock-macos-arm64.zip.sha256`. Users download them by name.
 - Never delete or move a pushed `v*` tag or a published release. If a release is broken, fix it forward with a new patch version.
-- Never change the release mechanics (`.github/workflows/build-release.yml`, `scripts/bundle_app.sh` apart from the version lines) without asking the owner first.
+- Never change the release mechanics (`.github/`, `scripts/` apart from the version lines in `scripts/bundle_app.sh`) without asking the owner first.
 
 ## Project layout
 
@@ -28,7 +28,9 @@ The owner's standing instructions are:
 - `Tests/MonitorBlockCoreTests/`: tests for the Core library, written with Swift Testing (`@Test`, `@Suite`). They use mock backends and never touch real displays or audio devices. Test names are in Chinese; follow that.
 - `scripts/bundle_app.sh`: builds the release binary and assembles `build/MonitorBlock.app`, including its `Info.plist`, then signs it ad-hoc.
 - `Resources/`: app icon.
-- `.github/workflows/build-release.yml`: the only CI workflow. It also publishes releases.
+- `scripts/prepare_release.py`: version bump, CHANGELOG and release notes. `scripts/release_check.py`: decides whether `main` has a version to publish. `scripts/pr_gate.py` and `scripts/pr_report.py`: the Merge checks. All use only the Python standard library.
+- `tests/test_release_tools.py`: tests for those Python scripts.
+- `.github/workflows/`: `ci.yml` (tests and build), `release.yml` (publishes releases) and `pr-review.yml` (Merge checks). `.github/MAINTAINERS` lists the maintainers' logins.
 
 Persisted state lives in `~/Library/Application Support/MonitorBlock/state.json` (`StateStore`) and in `UserDefaults`. Users upgrade in place, so new fields in `state.json` must decode with `decodeIfPresent` and a default, and renamed keys need a migration, as `StatusItemPositionMigration` does for the status item position. Add a test for every migration.
 
@@ -42,11 +44,12 @@ Run these from the repository root. GitHub Actions minutes may run out, so run e
 swift test                  # builds debug and runs all tests (46 tests at the time of writing, about 20 s)
 ./scripts/bundle_app.sh     # release build + build/MonitorBlock.app with ad-hoc signature (about 25 s)
 plutil -lint build/MonitorBlock.app/Contents/Info.plist
+python3 -B -m unittest discover -s tests   # release and pull request scripts
 ```
 
 These worked on macOS 27.2 with Apple Swift 6.4.4 on Apple Silicon. CI uses the `macos-15` runner with its default Xcode, which is older, so don't use APIs or language features newer than that toolchain without an availability check (v1.5.0 needed a follow-up fix for exactly this).
 
-To reproduce the release packaging step of CI without publishing anything:
+To reproduce the packaging step of CI (ad-hoc signed; never publish this zip):
 
 ```sh
 ditto -c -k --sequesterRsrc --keepParent build/MonitorBlock.app build/MonitorBlock-macos-arm64.zip
@@ -55,10 +58,10 @@ ditto -c -k --sequesterRsrc --keepParent build/MonitorBlock.app build/MonitorBlo
 
 These match what CI runs. The `.sha256` file records only the file name, so users can run `shasum -a 256 -c MonitorBlock-macos-arm64.zip.sha256` in their download folder. The `.sha256` assets of v1.5.3 and earlier record `build/MonitorBlock-macos-arm64.zip` instead; leave those assets as they are.
 
-There is no Swift linter or formatter configured in this repository; don't add one in an unrelated PR. Lint the script and the workflow when you touch them (both pass today):
+There is no Swift linter or formatter configured in this repository; don't add one in an unrelated PR. Lint the scripts and the workflows when you touch them:
 
 ```sh
-shellcheck scripts/bundle_app.sh
+shellcheck scripts/*.sh .github/*.sh
 actionlint
 ```
 
@@ -68,7 +71,12 @@ Every PR needs `swift test` and `./scripts/bundle_app.sh` to pass locally. Put t
 
 ## CI
 
-`build-release.yml` runs on pull requests to `main`, on pushes to `main`, on pushes of `v*` tags and on manual dispatch. It runs `swift test`, `./scripts/bundle_app.sh`, and packages the zip and its `.sha256`. On `v*` tags and manual runs it uploads them as the `MonitorBlock-macos-arm64` artifact; pushes to `main` and PRs only test and build. On a `v*` tag it first checks that the tag equals `v` plus `CFBundleShortVersionString` in `scripts/bundle_app.sh` and fails if not, and at the end it runs `gh release create`. It is the PR check, named `Build macOS App (Apple Silicon)`.
+`ci.yml` runs on every pull request and every push to `main`. It has two jobs, and both names are required checks, so don't rename them:
+
+- `Build macOS App (Apple Silicon)` runs `swift test` and `./scripts/bundle_app.sh`, and packages the zip and its `.sha256`.
+- `Release tools` tests the Python scripts and runs `shellcheck`.
+
+A push to `main` never cancels the CI run of an earlier push, because a release needs CI on its own commit. `pr-review.yml` adds the `Merge checks` job to pull requests (see "Issues and pull requests").
 
 ```sh
 gh pr checks <number>
@@ -82,55 +90,53 @@ If CI can't run because the Actions quota is used up, say so in the PR together 
 
 ### Version and semver
 
-- The version lives only in `scripts/bundle_app.sh`, in the `Info.plist` heredoc. Bump `CFBundleShortVersionString` (for example `1.5.3` → `1.5.4`) and increment `CFBundleVersion` by one (for example `15` → `16`). Check that nothing else mentions the old version: `git grep -n "<old version>" -- ':!CHANGELOG.md'`.
+- The version lives only in `scripts/bundle_app.sh`, in the `Info.plist` heredoc: `CFBundleShortVersionString`, and the build number `CFBundleVersion`, which goes up by one with each release. `scripts/prepare_release.py prepare` changes both. Never bump them in another PR: a new version on `main` is released.
 - Bug fixes get a patch release (`1.5.3` → `1.5.4`). New user-facing features get a minor release (`1.5.3` → `1.6.0`). Some old releases shipped features as patches; don't copy that. A major version, or anything that drops a macOS version or removes a feature, needs the owner's decision.
-- The tag is `v` plus `CFBundleShortVersionString`, for example `v1.5.4`. The tagged commit must contain that version in `scripts/bundle_app.sh`. The workflow fails on a tag that doesn't match, before it publishes anything; check it yourself before tagging anyway.
+- The tag is `v` plus `CFBundleShortVersionString`, for example `v1.5.4`. The release workflow creates it. Never push a `v*` tag by hand.
 
 ### When to release
 
-Release a small version as soon as merged changes are worth one, such as a user-visible fix or a feature. Don't batch them for weeks. Docs-only or CI-only changes don't need a release on their own. A release needs a green CI run on `main` or, if Actions can't run, a passing local `swift test` and `./scripts/bundle_app.sh` on the commit you tag.
+Release a small version as soon as merged changes are worth one, such as a user-visible fix or a feature. Don't batch them for weeks. Docs-only or CI-only changes don't need a release on their own. A release needs a green CI run on `main`. `python3 scripts/prepare_release.py pending` prints how many CHANGELOG lines are waiting.
 
 ### How to release
 
-Pushing a `v*` tag publishes the release. The workflow builds, tests, packages, and creates the GitHub release `MonitorBlock vX.Y.Z` with two assets, `MonitorBlock-macos-arm64.zip` and `MonitorBlock-macos-arm64.zip.sha256`. Its generated notes contain only the one-line install text, so you always replace the notes by hand afterwards. Write `${TAG}`, not `$TAG`, when a variable is followed by Chinese text in the workflow: before v1.5.4, `$TAG。` made the runner's bash drop the tag and garble the next character.
+Merging the release PR is the only step. Nobody tags, uploads or edits notes by hand.
 
-1. Open a release PR from the latest `origin/main`, for example `release/vX.Y.Z`. In it, bump the version in `scripts/bundle_app.sh` and move the CHANGELOG `Unreleased` entries under a new `## vX.Y.Z - YYYY-MM-DD` heading, leaving an empty `Unreleased` section. Run `swift test` and `./scripts/bundle_app.sh`, check `plutil -extract CFBundleShortVersionString raw build/MonitorBlock.app/Contents/Info.plist`, and squash-merge the PR once its check is green.
-2. Tag the merge commit and push only that tag:
-
-   ```sh
-   git fetch origin
-   git show origin/main:scripts/bundle_app.sh | grep -A1 CFBundleShortVersionString   # must show X.Y.Z
-   git tag vX.Y.Z origin/main
-   git push origin vX.Y.Z
-   ```
-
-3. Watch the tag's run until it passes: `gh run list --branch vX.Y.Z --limit 1`, then `gh run watch <run-id> --exit-status`. If it fails before the release step, fix the cause on `main` and release the next patch version instead of moving the tag.
-4. Write the release notes (below) to a file outside the repository and apply them: `gh release edit vX.Y.Z --notes-file <notes.md>`.
-5. Check the result. Don't install or run the app.
+1. Branch `release/vX.Y.Z` from the latest `origin/main` and run:
 
    ```sh
-   gh release view vX.Y.Z --json name,isDraft,isPrerelease,assets,body
-   mkdir -p /tmp/mb-release && gh release download vX.Y.Z -D /tmp/mb-release --clobber
-   (cd /tmp/mb-release && shasum -a 256 -c MonitorBlock-macos-arm64.zip.sha256)
-   (cd /tmp/mb-release && rm -rf MonitorBlock.app && ditto -x -k MonitorBlock-macos-arm64.zip . && plutil -extract CFBundleShortVersionString raw MonitorBlock.app/Contents/Info.plist)
+   python3 scripts/prepare_release.py prepare --bump patch   # or minor; major needs the owner's decision
+   python3 scripts/prepare_release.py notes X.Y.Z            # read the notes that will be published
    ```
 
-   The release must be marked Latest, not a draft or prerelease, have both assets, show the right version inside the zip, and have the full notes.
+   `prepare` bumps the version and the build number and moves the `Unreleased` entries under `## vX.Y.Z - YYYY-MM-DD`. It refuses if either language has no entries. Fix unclear entries in CHANGELOG.md, because the notes come from there. Run `swift test` and `./scripts/bundle_app.sh`.
+2. Open the PR with the title `Release X.Y.Z`. It may change only the version lines and CHANGELOG.md. Squash-merge it when CI and Merge checks are green.
+3. When CI passes on `main` for that commit, [release.yml](.github/workflows/release.yml) builds it on a macOS runner, signs it with the pinned identity ([macos-signing.md](.github/macos-signing.md)) and checks the zip. It then creates a draft release `MonitorBlock vX.Y.Z` with the notes and both assets, downloads the assets again and compares them, creates the tag, and publishes the release as Latest. If a step fails, no release is public. Watch it with `gh run list --workflow release.yml`.
+4. A last job opens a pull request in cliecy/homebrew-tap that updates `Casks/monitorblock.rb`. It needs the secret `TAP_TOKEN`. If the token is missing or refused, the run shows a warning with the version and SHA-256 to set by hand, and the release stays valid.
 
-If Actions can't run at all, ask the owner before you publish a release by hand. If they agree, build and package on the tagged commit with the commands in "Build, test and lint" (including the packaging commands), then run `gh release create vX.Y.Z build/MonitorBlock-macos-arm64.zip build/MonitorBlock-macos-arm64.zip.sha256 --title "MonitorBlock vX.Y.Z" --notes-file <notes.md>`. Keep the same asset names.
+The release commit is the commit on `main` that introduced the current version. PRs merged after it wait for the next release.
+
+**Retry.** A version counts as released only when its GitHub release is published. Every later passing CI run on `main` therefore retries a failed release. To retry at once, run `gh workflow run release.yml --ref main`. If CI failed on the release commit, re-run that CI run (`gh run rerun <run-id> --failed`); when it passes, the release continues. A leftover draft is replaced, and an existing tag is used if it points at the release commit. If the release commit itself is broken, or the tag points somewhere else, fix `main` and release the next patch version. Never move the tag.
+
+**Dry run.** `gh workflow run release.yml --ref main -f dry_run=true` builds, signs and checks the current version, even if it is already released. It keeps the zip, its checksum and the notes as artifacts of the run and changes nothing else. Use it after changing the release workflow or the signing setup.
+
+The jobs that sign or publish run in the GitHub environment `release`, which only `main` may use. They need the secrets `MACOS_RELEASE_P12` and `MACOS_RELEASE_PASSWORD`, and optionally `TAP_TOKEN`. If Actions can't run at all, ask the owner. Don't publish a release by hand.
+
+To check a published release, without installing or running the app:
+
+```sh
+gh release view vX.Y.Z --json name,isDraft,isPrerelease,assets,body
+mkdir -p /tmp/mb-release && gh release download vX.Y.Z -D /tmp/mb-release --clobber
+(cd /tmp/mb-release && shasum -a 256 -c MonitorBlock-macos-arm64.zip.sha256)
+```
 
 ### Release notes
 
-Write the notes from the version's CHANGELOG section. Follow the format of the v1.5.3 release (`gh release view v1.5.3`), which has Simplified Chinese first and English second:
-
-1. The one-line install text in Chinese, as in v1.5.3, with the right version.
-2. `## 更新内容`, then `## What's new`: one bullet for each change a user can notice, saying what changed for them rather than how the code changed. Leave out internal refactors, CI and docs.
-3. `## 升级注意事项`, then `## Upgrade notes`. Always say that the app is self-signed and not notarized, so the first launch of a new version may need right-click → Open or System Settings → Privacy & Security, and macOS may ask again for the audio capture permission used by the software volume. Also mention migrated settings, changed defaults, removed features and macOS version requirements (the app needs macOS 13; software volume needs macOS 14.2).
-4. The English install text, as in v1.5.3.
+`scripts/prepare_release.py notes` builds the notes from the version's CHANGELOG section, Simplified Chinese first and English second: the Chinese install text, `## 更新内容`, `## What's new`, `## 升级注意事项`, `## Upgrade notes` and the English install text. The upgrade notes are fixed text in the script (system requirements, self-signed and not notarized, permissions). Migrated settings, changed defaults and removed features belong in the CHANGELOG lines. When a system requirement or the signing changes, update the text in the script.
 
 ## CHANGELOG
 
-[CHANGELOG.md](CHANGELOG.md) starts with an `Unreleased` section, and each version has a `### 更新内容` list and a `### What's new` list. Every merged PR that users would notice adds one bullet to both lists under `Unreleased`, in the PR itself. If an external PR lacks it, add it when you merge. When you release, build the release notes from the `Unreleased` section, then rename it to the version as described above.
+[CHANGELOG.md](CHANGELOG.md) starts with an `Unreleased` section, and each version has a `### 更新内容` list and a `### What's new` list. Every merged PR that users would notice adds one bullet to both lists under `Unreleased`, in the PR itself. Write one bullet for each change a user can notice, saying what changed for them rather than how the code changed; leave out internal refactors, CI and docs. The bullets are published as the release notes. `prepare_release.py prepare` moves them under the new version.
 
 ## Issues and pull requests
 
@@ -148,18 +154,28 @@ Reply in the language the person wrote in.
 
 Triage:
 
-- **Merge** an external PR that meets the bar below. Run `swift test` and `./scripts/bundle_app.sh` on it locally too (`gh pr checkout <number>`). Squash-merge with `gh pr merge <number> --squash`, which is how every PR here has been merged, and add its CHANGELOG bullet if the author didn't. Then decide whether it is worth a release.
+- **Merge** an external PR that meets the bar below. Run `swift test` and `./scripts/bundle_app.sh` on it locally too (`gh pr checkout <number>`). Squash-merge with `gh pr merge <number> --squash`, which is how every PR here has been merged. Merge checks need its CHANGELOG bullets, so ask the author for them if they are missing. Then decide whether it is worth a release.
 - **Ask the owner** about feature requests that change defaults or scope, anything about signing, notarization, permissions, licensing or the release process, and anything you are not sure about. Ask through your coordinator or in the issue, and wait before acting.
 - **Reply** to questions, duplicates (link the original) and reports that need more information. For display and DDC problems, ask for the macOS version, the Mac model, the display model, how it is connected (direct, adapter, dock) and the MonitorBlock version. Don't ask for personal files. Close an issue only when the fix is released or the reporter confirms it.
 - If a report is a real bug you can fix, fix it in a PR that references the issue, and tell the reporter which release contains the fix.
 
 An external PR can be merged when all of these hold:
 
-- CI is green, and it passes locally.
+- CI and Merge checks are green, and it passes locally.
 - The change is clear, focused and within the project's scope: a menu bar tool for display configuration and DDC/CI and audio control of displays.
-- It doesn't touch LICENSE, `.github/workflows/`, the release parts of `scripts/bundle_app.sh` (bundle identifier, signing, packaging) or the version number.
+- It doesn't touch LICENSE, `.github/` or `scripts/` (build, signing, version, release and PR checks). The owner makes such changes in their own PR.
 - It doesn't bundle unrelated changes, build output or local settings.
 - Logic changes in `MonitorBlockCore` come with tests, and persisted-state changes stay backward compatible.
 - Display configuration keeps using `kCGConfigureForSession` and the safety rules in the README (never disable the last active display, restore the built-in display when all external displays are gone).
 
 If a PR meets everything except a small fix, ask the author to make it. Don't push to their branch without asking. If it changes behaviour on real hardware, ask the owner to test it live before you merge.
+
+### Merge checks
+
+[pr-review.yml](.github/workflows/pr-review.yml) runs `scripts/pr_gate.py` from `main`, never from the PR, on every pull request. It checks only the rules that can be read from file names and changed lines, and it does not replace a review. It sets one label and one comment, and the `Merge checks` job passes only for `ready-to-merge`. Fork PRs get a read-only token, so their label and comment may be missing, but the job result still counts.
+
+- `needs-changes`: `Sources/` or `Resources/` changed without a CHANGELOG bullet in both languages, build output is included, or the version in a release PR doesn't match its branch name.
+- `needs-owner`: a maintainer's PR touches LICENSE, `.github/` or `scripts/`, or a release PR from `release/vX.Y.Z` changes more than the version lines and CHANGELOG.md. The owner accepts it with the label `owner-approved`. A new commit removes that label. Agents never add it themselves unless the owner says so.
+- `blocked`: an external PR touches LICENSE, `.github/` or `scripts/`. No label overrides this.
+
+The label `no-changelog` says that users cannot notice the change and skips only the CHANGELOG rule. Use it for refactors, tests and maintainer docs. Adding or removing either label runs the checks again.
