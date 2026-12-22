@@ -29,7 +29,7 @@ The owner's standing instructions are:
 - `scripts/bundle_app.sh`: builds the release binary and assembles `build/MonitorBlock.app`, including its `Info.plist`, then signs it ad-hoc.
 - `Resources/`: app icon.
 - `scripts/prepare_release.py`: version bump, CHANGELOG and release notes. `scripts/release_check.py`: decides whether `main` has a version to publish. `scripts/pr_gate.py` and `scripts/pr_report.py`: the Merge checks. All use only the Python standard library.
-- `tests/test_release_tools.py`: tests for those Python scripts.
+- `Tests/test_release_tools.py`: tests for those Python scripts.
 - `.github/workflows/`: `ci.yml` (tests and build), `release.yml` (publishes releases) and `pr-review.yml` (Merge checks). `.github/MAINTAINERS` lists the maintainers' logins.
 
 Persisted state lives in `~/Library/Application Support/MonitorBlock/state.json` (`StateStore`) and in `UserDefaults`. Users upgrade in place, so new fields in `state.json` must decode with `decodeIfPresent` and a default, and renamed keys need a migration, as `StatusItemPositionMigration` does for the status item position. Add a test for every migration.
@@ -44,7 +44,7 @@ Run these from the repository root. GitHub Actions minutes may run out, so run e
 swift test                  # builds debug and runs all tests (46 tests at the time of writing, about 20 s)
 ./scripts/bundle_app.sh     # release build + build/MonitorBlock.app with ad-hoc signature (about 25 s)
 plutil -lint build/MonitorBlock.app/Contents/Info.plist
-python3 -B -m unittest discover -s tests   # release and pull request scripts
+python3 -B -m unittest discover -s Tests   # release and pull request scripts
 ```
 
 These worked on macOS 27.2 with Apple Swift 6.4.4 on Apple Silicon. CI uses the `macos-15` runner with its default Xcode, which is older, so don't use APIs or language features newer than that toolchain without an availability check (v1.5.0 needed a follow-up fix for exactly this).
