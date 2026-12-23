@@ -7,8 +7,20 @@ v1.5.3 is the first release with hand-written release notes. The entries for v1.
 ## Unreleased
 
 ### 更新内容
+- 场景：把当前的屏幕开关、主屏、排列、镜像、外接屏亮度与声音输出存成一个场景，在菜单栏面板顶部点一下就能全部恢复。缺少部分显示器时会应用其余部分，并说明哪台没接、哪项没有恢复。
+- 自动场景：在主窗口「排列与场景」中，可让某个场景在恰好接上那组显示器时自动应用，默认关闭。手动改动会一直保留，直到所接的显示器再次变化；启动应用或唤醒 Mac 本身不会触发。
+- 原有的布局预设会自动成为场景，照常只恢复排列；从菜单选择「用当前设置更新」或以同名保存，即可让它记住整套设置。
+- 没有内置屏可用时（如 Mac mini 或合盖使用），拔掉唯一亮着的显示器后，会自动点亮之前停用的另一台，避免黑屏。
+- 修复了停用的显示器重新连接后，可能多出一张「已停用」重复卡片的问题。
+- 2.0 的版本号代表这次更新的规模：现有设置与规则全部保留，升级后无需任何操作。
 
 ### What's new
+- Scenes: save which displays are on, the main display, arrangement, mirroring, external display brightness and the sound output as one scene, then restore it all with one click at the top of the menu bar panel. If some displays are missing, the rest is applied and MonitorBlock tells you what was not connected or not restored.
+- Automatic scenes: in the main window under "排列与场景" (Arrangement and Scenes), a scene can apply itself when exactly its set of displays is connected. This is off by default. Manual changes stay until the set of connected displays changes again, and launching the app or waking the Mac does not trigger a scene by itself.
+- Existing layout presets become scenes automatically and still restore only the arrangement. Choose "用当前设置更新" (Update with Current Settings) in the scene's menu, or save under the same name, to make one remember the full setup.
+- When no built-in display is available, for example on a Mac mini or with the lid closed, unplugging the only lit display now turns on another display you had disabled, instead of leaving you without a picture.
+- Fixed a duplicate "disabled" card that could appear after a disabled display was reconnected.
+- The 2.0 version number marks the size of this update. All settings and rules carry over, and upgrading needs no action.
 
 ## v1.5.5 - 2026-12-21
 

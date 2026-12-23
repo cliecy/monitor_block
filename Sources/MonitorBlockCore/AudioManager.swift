@@ -595,10 +595,12 @@ public final class AudioManager: @unchecked Sendable {
     public func setDDCBrightness(_ percent: Int, endpointIndex: Int, displayUUID: String? = nil) -> Bool {
         let ctx = resolveDisplayContext(endpointIndex: endpointIndex, displayUUID: displayUUID)
         let clamped = min(max(percent, 0), 100)
+        guard ddcBackend.setBrightness(clamped, endpointIndex: ctx.resolvedIndex) else { return false }
+        // 写入失败时不缓存，否则保存场景会记下显示器从未有过的亮度
         lock.lock()
         cachedDDCBrightness[ctx.primaryKey] = clamped
         lock.unlock()
-        return ddcBackend.setBrightness(clamped, endpointIndex: ctx.resolvedIndex)
+        return true
     }
 
     @discardableResult

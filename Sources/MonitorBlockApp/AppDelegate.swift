@@ -18,7 +18,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var popover: MenuBarPanelController!
     private var appViewModel: AppViewModel!
     private var mainWindowController: MainAppWindowController?
-    private var wakeObserver: NSObjectProtocol?
+    private var workspaceObservers: [NSObjectProtocol] = []
     private let refreshScheduler = DeviceRefreshScheduler()
     private var lastStatusPresentation: StatusBarPresentation?
 
@@ -70,6 +70,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             },
             onStatusChanged: { [weak self] in
                 self?.updateStatusIcon()
+            },
+            isInterfaceVisible: { [weak self] in
+                guard let self else { return false }
+                return self.popover?.isShown == true || self.mainWindowController?.window?.isVisible == true
             }
         )
 
@@ -88,6 +92,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         displayManager.startObservingReconfiguration { [weak self] in
             Task { @MainActor in
                 self?.scheduleRefresh(.displayChange)
+                self?.appViewModel.sceneAutomation.displaysDidChange()
             }
         }
 
@@ -97,15 +102,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didWakeNotification,
+        observeWorkspace(NSWorkspace.screensDidSleepNotification) { delegate in
+            delegate.displayManager.areScreensAsleep = true
+            delegate.appViewModel.sceneAutomation.screensDidSleep()
+        }
+        for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
+            observeWorkspace(name) { delegate in
+                delegate.displayManager.areScreensAsleep = false
+                delegate.scheduleRefresh(.wake)
+                delegate.appViewModel.sceneAutomation.screensDidWake()
+            }
+        }
+    }
+
+    private func observeWorkspace(_ name: Notification.Name, _ handler: @escaping @MainActor (AppDelegate) -> Void) {
+        workspaceObservers.append(NSWorkspace.shared.notificationCenter.addObserver(
+            forName: name,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                self?.scheduleRefresh(.wake)
+                guard let self else { return }
+                handler(self)
             }
-        }
+        })
     }
 
     /// 当应用已在菜单栏常驻时，用户再次从 Finder / Spotlight 打开 MonitorBlock.app 直接唤出独立桌面主窗口
@@ -118,9 +138,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         displayManager.stopObservingReconfiguration()
         audioManager.stopObservingChanges()
         audioManager.stopSoftwareVolume()
-        if let wakeObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
-        }
+        workspaceObservers.forEach(NSWorkspace.shared.notificationCenter.removeObserver)
         if autoRestoreOnQuit {
             _ = try? displayManager.enableAllDisplays()
         }
@@ -190,18 +208,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func promptSaveCurrentPreset() {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
-        alert.messageText = "保存当前显示器布局"
-        alert.informativeText = "为当前的多屏相对位置和主屏设置命名："
+        alert.messageText = "把当前设置保存为场景"
+        alert.informativeText = "包括屏幕开关、主屏、排列、镜像、亮度与声音输出。同名场景会被更新。"
         alert.addButton(withTitle: "保存")
         alert.addButton(withTitle: "取消")
 
         let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
-        input.placeholderString = "例如：办公三屏 / 便携双屏"
+        input.placeholderString = "例如：办公桌 / 演示"
         alert.accessoryView = input
+        alert.window.initialFirstResponder = input
 
         if alert.runModal() == .alertFirstButtonReturn {
-            displayManager.savePreset(name: input.stringValue)
-            appViewModel.refresh(readHardwareDDC: false)
+            appViewModel.saveScene(name: input.stringValue)
         }
     }
 }

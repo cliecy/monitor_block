@@ -4,13 +4,17 @@ import OSLog
 
 public final class DisplayManager {
     private static let recoveryLog = Logger(subsystem: "local.cliecy.MonitorBlock", category: "DisplayRecovery")
-    private let backend: DisplayBackend
+    let backend: DisplayBackend
     private let store: StateStoreProtocol
     private var cache: [CGDirectDisplayID: CachedDisplayRecord]
-    private var presets: [LayoutPreset]
+    var presets: [LayoutPreset]
     private var disableRules: [String: DisableLayoutRule]
-    private var preDisableSnapshots: [String: [DisplayPlacement]]
+    var preDisableSnapshots: [String: [DisplayPlacement]]
     private var customNames: [String: String]
+    /// 每次应用场景或取消时更换；应用过程在等待显示器上线后据此判断自己是否已被取代。
+    var sceneRun = UUID()
+    /// 屏幕睡眠时外接屏可能暂时离线，此时不能据此改动用户停用的外接屏。
+    public var areScreensAsleep = false
 
     public var isPrivateAPIAvailable: Bool {
         backend.isPrivateAPIAvailable
@@ -30,7 +34,7 @@ public final class DisplayManager {
         self.customNames = loaded.customNames
     }
 
-    private func persist() {
+    func persist() {
         let existing = store.loadState()
         let state = PersistedAppState(
             cachedDisplays: cache.values.sorted { $0.id < $1.id },
@@ -51,11 +55,17 @@ public final class DisplayManager {
     public func listDisplays(includeBuiltin: Bool = false) -> [DisplayInfo] {
         let snapshots = backend.fetchDisplays()
         var liveIDs = Set<CGDirectDisplayID>()
+        let liveUUIDs = Set(snapshots.map(\.uuid))
         var cacheChanged = false
 
         // 第一遍：计算每块在线屏幕的显示名称与 UUID，供镜像从属屏解析 masterName
         var resolvedMetaByID: [CGDirectDisplayID: (uuid: String, name: String, systemName: String, customName: String?)] = [:]
         for snap in snapshots {
+            // displayID 会在重启或重连后分给另一台显示器，旧记录只有 UUID 相同才可沿用
+            if let stale = cache[snap.id], stale.uuid != snap.uuid {
+                cache.removeValue(forKey: snap.id)
+                cacheChanged = true
+            }
             let existing = cache[snap.id]
             let systemName: String
             if let name = snap.name, !name.isEmpty {
@@ -148,6 +158,12 @@ public final class DisplayManager {
             }
         }
 
+        // 停用后以新的 displayID 重新上线的显示器：清掉旧记录，避免同一台屏多出一张「已停用」卡片
+        for (id, record) in cache where record.disabledByApp && !liveIDs.contains(id) && liveUUIDs.contains(record.uuid) {
+            cache.removeValue(forKey: id)
+            cacheChanged = true
+        }
+
         // 将被本工具软断开后从系统在线列表中消失的显示器合并回来，方便一键恢复
         for (id, record) in cache where record.disabledByApp && !liveIDs.contains(id) {
             if !includeBuiltin && record.isBuiltin {
@@ -197,8 +213,33 @@ public final class DisplayManager {
 
     // MARK: - Enable / Disable with Layout Rules
 
-    /// 启用或停用任意显示器（支持内置屏与外接屏，但严格禁止停用最后一块独立活跃屏）
+    /// 启用或停用任意显示器（支持内置屏与外接屏，但严格禁止停用最后一块独立活跃屏），并应用「关闭后」布局规则
     public func setDisplay(id: CGDirectDisplayID, enabled: Bool) throws {
+        let snapshot = enabled ? [] : captureCurrentLayout()
+        let target = try switchPower(id: id, enabled: enabled)
+
+        if !enabled {
+            // 保存关闭前的完整布局，供重新开启时恢复
+            if !snapshot.isEmpty {
+                preDisableSnapshots[target.uuid] = snapshot
+                persist()
+            }
+            if let rule = disableRules[target.uuid], !rule.layoutOnDisable.isEmpty {
+                try? applyLayout(rule.layoutOnDisable)
+            }
+        } else {
+            let shouldRestore = disableRules[target.uuid]?.restorePreviousOnEnable ?? true
+            if shouldRestore, let snapshot = preDisableSnapshots[target.uuid], !snapshot.isEmpty {
+                try? applyLayout(snapshot)
+                preDisableSnapshots.removeValue(forKey: target.uuid)
+                persist()
+            }
+        }
+    }
+
+    /// 开关一台显示器的唯一入口，手动操作与场景共用同一套安全检查；不触发任何布局规则。
+    @discardableResult
+    func switchPower(id: CGDirectDisplayID, enabled: Bool) throws -> DisplayInfo {
         let allDisplays = listDisplays(includeBuiltin: true)
         guard let target = allDisplays.first(where: { $0.id == id }) else {
             throw MonitorBlockError.displayNotFound(id)
@@ -210,12 +251,6 @@ public final class DisplayManager {
             }
             if target.isIndependentActive && !hasOtherDisplay {
                 throw MonitorBlockError.cannotDisableLastActiveDisplay
-            }
-
-            // 关闭前自动保存完整布局快照，供后续恢复
-            let currentSnapshot = captureCurrentLayout(from: allDisplays)
-            if !currentSnapshot.isEmpty {
-                preDisableSnapshots[target.uuid] = currentSnapshot
             }
 
             // 如果目标屏正处于镜像从属态，先解除镜像再软断开
@@ -244,19 +279,7 @@ public final class DisplayManager {
         record.isBuiltin = target.isBuiltin
         cache[id] = record
         persist()
-
-        if !enabled {
-            if let rule = disableRules[target.uuid], !rule.layoutOnDisable.isEmpty {
-                try? applyLayout(rule.layoutOnDisable)
-            }
-        } else {
-            let shouldRestore = disableRules[target.uuid]?.restorePreviousOnEnable ?? true
-            if shouldRestore, let snapshot = preDisableSnapshots[target.uuid], !snapshot.isEmpty {
-                try? applyLayout(snapshot)
-                preDisableSnapshots.removeValue(forKey: target.uuid)
-                persist()
-            }
-        }
+        return target
     }
 
     public func setExternalDisplay(id: CGDirectDisplayID, enabled: Bool) throws {
@@ -364,25 +387,35 @@ public final class DisplayManager {
         return unmirrored
     }
 
-    /// 紧急安全兜底：如果所有外接屏都断开/不可用，且内置屏处于被停用状态，立即恢复内置屏防止黑屏锁死
+    /// 紧急安全兜底：没有任何可用屏幕时，立即恢复被停用的内置屏；没有可恢复的内置屏（Mac mini、合盖）时恢复被停用的外接屏
     public func ensureBuiltinActiveIfNoExternalActive() {
         let allDisplays = listDisplays(includeBuiltin: true)
         let disabledBuiltins = allDisplays.filter { $0.isBuiltin && $0.usageMode == .disabled }
-        guard !disabledBuiltins.isEmpty else { return }
+        let disabledExternals = areScreensAsleep ? [] : allDisplays.filter { !$0.isBuiltin && $0.disabledByApp }
+        guard !disabledBuiltins.isEmpty || !disabledExternals.isEmpty else { return }
 
-        let externals = allDisplays.filter { !$0.isBuiltin && $0.isEnabledForDisplay }
-        for display in externals {
+        let enabled = allDisplays.filter(\.isEnabledForDisplay)
+        for display in enabled where !display.isBuiltin {
             Self.recoveryLog.notice("External id=\(display.id) vendor=\(display.vendorID ?? 0) model=\(display.modelID ?? 0) placeholder=\(display.isVirtualPlaceholder)")
         }
-        guard !externals.contains(where: { !$0.isVirtualPlaceholder }) else { return }
+        guard !enabled.contains(where: { !$0.isVirtualPlaceholder }) else { return }
 
-        for builtin in disabledBuiltins {
-            do {
-                try setDisplay(id: builtin.id, enabled: true)
-                Self.recoveryLog.notice("Requested built-in display recovery id=\(builtin.id)")
-            } catch {
-                Self.recoveryLog.error("Built-in display recovery failed id=\(builtin.id): \(String(describing: error), privacy: .public)")
+        for display in disabledBuiltins {
+            recover(display)
+        }
+        if !listDisplays(includeBuiltin: true).contains(where: { $0.isBuiltin && $0.isEnabledForDisplay }) {
+            for display in disabledExternals {
+                recover(display)
             }
+        }
+    }
+
+    private func recover(_ display: DisplayInfo) {
+        do {
+            try setDisplay(id: display.id, enabled: true)
+            Self.recoveryLog.notice("Requested display recovery id=\(display.id) builtin=\(display.isBuiltin)")
+        } catch {
+            Self.recoveryLog.error("Display recovery failed id=\(display.id): \(String(describing: error), privacy: .public)")
         }
     }
 
@@ -498,7 +531,7 @@ public final class DisplayManager {
         captureCurrentLayout(from: listDisplays(includeBuiltin: true))
     }
 
-    private func captureCurrentLayout(from displays: [DisplayInfo]) -> [DisplayPlacement] {
+    func captureCurrentLayout(from displays: [DisplayInfo]) -> [DisplayPlacement] {
         displays
             .filter(\.isIndependentActive)
             .map {
@@ -555,42 +588,6 @@ public final class DisplayManager {
         try applyLayout(current)
     }
 
-    // MARK: - Presets CRUD
-
-    public func listPresets() -> [LayoutPreset] {
-        presets
-    }
-
-    @discardableResult
-    public func savePreset(name: String, placements: [DisplayPlacement]? = nil) -> LayoutPreset {
-        let resolvedPlacements = placements ?? captureCurrentLayout()
-        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let finalName = trimmed.isEmpty ? "布局 \(presets.count + 1)" : trimmed
-
-        if let existingIdx = presets.firstIndex(where: { $0.name == finalName }) {
-            presets[existingIdx].placements = resolvedPlacements
-            persist()
-            return presets[existingIdx]
-        }
-
-        let preset = LayoutPreset(name: finalName, placements: resolvedPlacements)
-        presets.append(preset)
-        persist()
-        return preset
-    }
-
-    public func deletePreset(id: UUID) {
-        presets.removeAll { $0.id == id }
-        persist()
-    }
-
-    public func applyPreset(id: UUID) throws {
-        guard let preset = presets.first(where: { $0.id == id }) else {
-            throw MonitorBlockError.presetNotFound(id)
-        }
-        try applyLayout(preset.placements)
-    }
-
     // MARK: - Disable Rules CRUD
 
     public func listDisableRules() -> [DisableLayoutRule] {
@@ -633,6 +630,9 @@ public final class DisplayManager {
             for pIdx in presets.indices {
                 for idx in presets[pIdx].placements.indices where presets[pIdx].placements[idx].uuid == uuid {
                     presets[pIdx].placements[idx].name = latestName
+                }
+                for idx in (presets[pIdx].displays ?? []).indices where presets[pIdx].displays?[idx].uuid == uuid {
+                    presets[pIdx].displays?[idx].name = latestName
                 }
             }
             for (ruleKey, var rule) in disableRules {
