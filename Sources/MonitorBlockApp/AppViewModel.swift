@@ -14,7 +14,7 @@ final class AppViewModel: ObservableObject {
 
     enum MainWindowSection: String, CaseIterable, Identifiable {
         case displays = "显示器管理"
-        case arrangement = "排列与预设"
+        case arrangement = "排列与场景"
         case disableRules = "关闭后规则"
         case audio = "声音与外接音量"
         case settings = "通用设置"
@@ -43,6 +43,11 @@ final class AppViewModel: ObservableObject {
     // Display & Layout State
     @Published var displays: [DisplayInfo] = []
     @Published var presets: [LayoutPreset] = []
+    /// 屏幕现状符合的场景，在菜单栏面板中高亮
+    @Published var currentSceneID: UUID?
+    private var lastSceneID: UUID?
+    private var sceneDeviceTask: Task<Void, Never>?
+    private(set) var sceneAutomation: SceneAutomation!
     @Published var livePlacements: [DisplayPlacement] = []
     @Published var selectedLiveUUID: String?
     @Published var newPresetName: String = ""
@@ -113,6 +118,7 @@ final class AppViewModel: ObservableObject {
     private let onToggleAutoRestore: () -> Void
     private let onQuit: () -> Void
     private let onStatusChanged: () -> Void
+    private let isInterfaceVisible: () -> Bool
 
     private static let inputProtocolKey = "MonitorBlock.inputProtocolMode"
     private static let softwareVolumeKey = "MonitorBlock.softwareVolumeEnabled"
@@ -131,7 +137,8 @@ final class AppViewModel: ObservableObject {
         onPromptSavePreset: @escaping () -> Void,
         onToggleAutoRestore: @escaping () -> Void,
         onQuit: @escaping () -> Void,
-        onStatusChanged: @escaping () -> Void
+        onStatusChanged: @escaping () -> Void,
+        isInterfaceVisible: @escaping () -> Bool
     ) {
         self.displayManager = displayManager
         self.audioManager = audioManager
@@ -142,6 +149,7 @@ final class AppViewModel: ObservableObject {
         self.onToggleAutoRestore = onToggleAutoRestore
         self.onQuit = onQuit
         self.onStatusChanged = onStatusChanged
+        self.isInterfaceVisible = isInterfaceVisible
 
         // 全局协议始终保持 .auto（按每台显示器的 EDID 厂商与 MCCS 0xF3 硬件能力自动分流，避免实验室 DELL 与家里 LG 互相污染）；
         // 清理旧版本可能残留的全局协议覆盖，个别显示器若需固定协议均按 UUID 独立存储在 displayInputProtocols 中。
@@ -155,6 +163,9 @@ final class AppViewModel: ObservableObject {
         }
         self.isSoftwareVolumeEnabled = softVolEnabled
         self.audioManager.isSoftwareVolumeEnabled = softVolEnabled
+        self.sceneAutomation = SceneAutomation(manager: displayManager) { [weak self] scene in
+            self?.applyScene(scene, isAutomatic: true)
+        }
 
         refresh(readHardwareDDC: false)
     }
@@ -168,6 +179,8 @@ final class AppViewModel: ObservableObject {
         isPrivateAPIAvailable = displayManager.isPrivateAPIAvailable
         displays = displayManager.listDisplays(includeBuiltin: true)
         presets = displayManager.listPresets()
+        let matching = presets.filter { DisplayManager.isCurrent($0, on: displays) }
+        currentSceneID = (matching.first { $0.id == lastSceneID } ?? matching.first)?.id
         livePlacements = displayManager.captureCurrentLayout()
         savedRuleUUIDs = Set(displayManager.listDisableRules().map(\.targetDisplayUUID))
         launchAtLoginEnabled = launchAtLogin.isEnabled
@@ -503,93 +516,63 @@ final class AppViewModel: ObservableObject {
 
     // MARK: - Display Power & Role Actions (Main / Extended / Mirrored)
 
-    func setDisplay(_ display: DisplayInfo, enabled: Bool) {
+    /// 手动改动屏幕的统一入口：先让进行中的场景停下，改完后告知自动场景保持现状。
+    private func changeDisplays(_ success: @autoclosure () -> String?, _ change: () throws -> Void) {
         clearBanner()
+        stopSceneInProgress()
         do {
-            try displayManager.setDisplay(id: display.id, enabled: enabled)
-            showBanner(enabled ? "已开启「\(display.name)」" : "已停用「\(display.name)」", isError: false)
-            refresh(readHardwareDDC: false)
-            onStatusChanged()
+            try change()
+            if let text = success() {
+                showBanner(text, isError: false)
+            }
         } catch {
             showBanner(error.localizedDescription, isError: true)
-            refresh(readHardwareDDC: false)
+        }
+        sceneAutomation.userDidChangeDisplays()
+        refresh(readHardwareDDC: false)
+        onStatusChanged()
+    }
+
+    func setDisplay(_ display: DisplayInfo, enabled: Bool) {
+        changeDisplays(enabled ? "已开启「\(display.name)」" : "已停用「\(display.name)」") {
+            try displayManager.setDisplay(id: display.id, enabled: enabled)
         }
     }
 
     func setDisplayAsMain(_ display: DisplayInfo) {
-        clearBanner()
-        do {
+        changeDisplays("已将「\(display.name)」设为主屏幕") {
             try displayManager.setAsMainDisplay(id: display.id)
-            showBanner("已将「\(display.name)」设为主屏幕", isError: false)
-            refresh(readHardwareDDC: false)
-            onStatusChanged()
-        } catch {
-            showBanner(error.localizedDescription, isError: true)
-            refresh(readHardwareDDC: false)
         }
     }
 
     func setDisplayAsExtended(_ display: DisplayInfo) {
-        clearBanner()
-        do {
+        changeDisplays("已将「\(display.name)」设为拓展显示器") {
             try displayManager.setAsExtendedDisplay(id: display.id)
-            showBanner("已将「\(display.name)」设为拓展显示器", isError: false)
-            refresh(readHardwareDDC: false)
-            onStatusChanged()
-        } catch {
-            showBanner(error.localizedDescription, isError: true)
-            refresh(readHardwareDDC: false)
         }
     }
 
     func setDisplayAsMirror(_ display: DisplayInfo, master: DisplayInfo) {
-        clearBanner()
-        do {
+        changeDisplays("「\(display.name)」现已镜像「\(master.name)」") {
             try displayManager.setMirrorDisplay(id: display.id, masterID: master.id)
-            showBanner("「\(display.name)」现已镜像「\(master.name)」", isError: false)
-            refresh(readHardwareDDC: false)
-            onStatusChanged()
-        } catch {
-            showBanner(error.localizedDescription, isError: true)
-            refresh(readHardwareDDC: false)
         }
     }
 
     func stopAllMirroring() {
-        clearBanner()
-        do {
-            let ids = try displayManager.stopAllMirroring()
-            if !ids.isEmpty {
-                showBanner("已取消全部屏幕镜像", isError: false)
-            }
-            refresh(readHardwareDDC: false)
-            onStatusChanged()
-        } catch {
-            showBanner(error.localizedDescription, isError: true)
+        var stopped: [CGDirectDisplayID] = []
+        changeDisplays(stopped.isEmpty ? nil : "已取消全部屏幕镜像") {
+            stopped = try displayManager.stopAllMirroring()
         }
     }
 
     func disableAllExternal() {
-        clearBanner()
-        do {
+        changeDisplays("已停用全部外接显示器") {
             try displayManager.disableAllExternal()
-            showBanner("已停用全部外接显示器", isError: false)
-            refresh(readHardwareDDC: false)
-            onStatusChanged()
-        } catch {
-            showBanner(error.localizedDescription, isError: true)
         }
     }
 
     func enableAllDisplays() {
-        clearBanner()
-        do {
+        changeDisplays("已恢复全部显示器") {
             try displayManager.enableAllDisplays()
-            showBanner("已恢复全部显示器", isError: false)
-            refresh(readHardwareDDC: false)
-            onStatusChanged()
-        } catch {
-            showBanner(error.localizedDescription, isError: true)
         }
     }
 
@@ -629,45 +612,117 @@ final class AppViewModel: ObservableObject {
         onStatusChanged()
     }
 
-    // MARK: - Layout Arrangement & Presets
+    // MARK: - Layout Arrangement & Scenes
 
     func applyLiveLayout() {
-        clearBanner()
-        do {
+        changeDisplays("已应用当前多屏布局") {
             try displayManager.applyLayout(livePlacements)
-            showBanner("已应用当前多屏布局", isError: false)
-            refresh(readHardwareDDC: false)
-            onStatusChanged()
-        } catch {
-            showBanner(error.localizedDescription, isError: true)
         }
     }
 
-    func saveCurrentAsPreset() {
-        let preset = displayManager.savePreset(name: newPresetName, placements: livePlacements)
+    /// 把当前的开关、镜像、排列、亮度与声音输出保存为场景；同名场景会被更新。
+    func saveScene(name: String, placements: [DisplayPlacement]? = nil) {
+        let devices = audioManager.sceneDevices(for: displayManager.listDisplays(includeBuiltin: true))
+        let scene = displayManager.savePreset(
+            name: name,
+            placements: placements,
+            brightness: devices.brightness,
+            audioOutput: devices.audioOutput
+        )
+        lastSceneID = scene.id
+        refresh(readHardwareDDC: false)
+        showBanner("已保存场景「\(scene.name)」", isError: false)
+    }
+
+    func saveArrangementAsScene() {
+        saveScene(name: newPresetName, placements: livePlacements)
         newPresetName = ""
-        presets = displayManager.listPresets()
-        showBanner("已保存布局预设「\(preset.name)」", isError: false)
-        onStatusChanged()
     }
 
-    func applyPreset(_ preset: LayoutPreset) {
+    func applyScene(_ scene: LayoutPreset, isAutomatic: Bool = false) {
         clearBanner()
-        do {
-            try displayManager.applyPreset(id: preset.id)
-            showBanner("已切换到布局预设「\(preset.name)」", isError: false)
-            refresh(readHardwareDDC: false)
-            onStatusChanged()
-        } catch {
-            showBanner(error.localizedDescription, isError: true)
+        stopSceneInProgress()
+        if !isAutomatic {
+            sceneAutomation.userDidChangeDisplays()
         }
+        sceneAutomation.sceneWillApply()
+        let litBefore = Set(displays.filter(\.isEnabledForDisplay).map(\.uuid))
+
+        Task {
+            do {
+                let report = try await displayManager.applyScene(id: scene.id)
+                guard !report.wasSuperseded else { return }
+                lastSceneID = scene.id
+                sceneDidFinish(text: report.message, isError: !report.isComplete)
+                let litNow = Set(displays.filter(\.isEnabledForDisplay).map(\.uuid))
+                restoreDevices(of: scene, report: report, afterPowerOn: !litNow.isSubset(of: litBefore))
+            } catch {
+                sceneDidFinish(text: "无法切换到场景「\(scene.name)」：\(error.localizedDescription)", isError: true)
+            }
+        }
+    }
+
+    private func sceneDidFinish(text: String, isError: Bool) {
+        sceneAutomation.sceneDidApply()
+        refresh(readHardwareDDC: false)
+        onStatusChanged()
+        announce(text, isError: isError)
+    }
+
+    private func restoreDevices(of scene: LayoutPreset, report: SceneApplyReport, afterPowerOn: Bool) {
+        let manager = displayManager
+        let audio = audioManager
+        sceneDeviceTask?.cancel()
+        sceneDeviceTask = Task {
+            if afterPowerOn {
+                // 刚点亮的显示器会应答 DDC 却不生效，先等它完成启动
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+            }
+            let issues = await audio.restoreSceneDevices(scene, displays: { manager.listDisplays(includeBuiltin: true) })
+            guard !Task.isCancelled else { return }
+            refresh(readHardwareDDC: true)
+            if !issues.isEmpty {
+                var full = report
+                full.deviceIssues = issues
+                announce(full.message, isError: true)
+            }
+        }
+    }
+
+    private func stopSceneInProgress() {
+        displayManager.cancelSceneInProgress()
+        sceneDeviceTask?.cancel()
+    }
+
+    /// 自动场景触发时面板通常没有打开，结果改在屏幕上短暂显示。
+    private func announce(_ text: String, isError: Bool) {
+        showBanner(text, isError: isError)
+        if !isInterfaceVisible() {
+            SceneNoticeOverlay.shared.show(text, isError: isError)
+        }
+    }
+
+    func setScene(_ scene: LayoutPreset, appliesAutomatically: Bool) {
+        displayManager.setPreset(id: scene.id, appliesAutomatically: appliesAutomatically)
+        presets = displayManager.listPresets()
     }
 
     func deletePreset(_ preset: LayoutPreset) {
         displayManager.deletePreset(id: preset.id)
-        presets = displayManager.listPresets()
-        showBanner("已删除预设「\(preset.name)」", isError: false)
-        onStatusChanged()
+        refresh(readHardwareDDC: false)
+        showBanner("已删除场景「\(preset.name)」", isError: false)
+    }
+
+    func sceneSummary(_ scene: LayoutPreset) -> String {
+        guard let displays = scene.displays else {
+            return "\(scene.placements.count) 块屏幕 · 仅排列"
+        }
+        let on = displays.filter(\.isOn)
+        var parts = ["\(on.count) 块屏幕"]
+        if on.count < displays.count { parts.append("关闭 \(displays.count - on.count) 块") }
+        if on.contains(where: { $0.brightness != nil }) { parts.append("亮度") }
+        if let audio = scene.audioOutput { parts.append(audio.name) }
+        return parts.joined(separator: " · ")
     }
 
     func markPlacementAsMain(uuid: String, inLive: Bool) {
@@ -1073,6 +1128,7 @@ final class AppViewModel: ObservableObject {
 
     func updateDDCBrightness(endpointIndex: Int, displayUUID: String? = nil, value: Double) {
         let clamped = min(max(value, 0.0), 1.0)
+        sceneDeviceTask?.cancel()
         ddcBrightness[endpointIndex] = clamped
 
         pendingBrightnessWorkItems[endpointIndex]?.cancel()
@@ -1091,6 +1147,7 @@ final class AppViewModel: ObservableObject {
 
     func selectAudioOutput(_ device: AudioOutputDevice) {
         clearBanner()
+        sceneDeviceTask?.cancel()
         softwareVolumeError = nil
         if audioManager.selectOutputDevice(id: device.id) {
             refresh(readHardwareDDC: true)

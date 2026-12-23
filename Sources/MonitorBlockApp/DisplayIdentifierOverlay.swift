@@ -175,3 +175,69 @@ private struct IdentifyBadgeView: View {
         )
     }
 }
+
+/// 面板与主窗口都没打开时，在主屏下方短暂说明场景的切换结果
+@MainActor
+final class SceneNoticeOverlay {
+    static let shared = SceneNoticeOverlay()
+
+    private var window: NSWindow?
+
+    private init() {}
+
+    func show(_ text: String, isError: Bool) {
+        window?.orderOut(nil)
+        guard let screen = NSScreen.screens.first else { return }
+
+        let content = NSHostingController(rootView: SceneNoticeView(text: text, isError: isError))
+        // 否则按最窄宽度折行算出的高度会把窗口撑得很高
+        content.sizingOptions = []
+        let size = content.sizeThatFits(in: NSSize(width: 480, height: 400))
+        let frame = screen.visibleFrame
+        let notice = NSWindow(
+            contentRect: NSRect(x: frame.midX - size.width / 2, y: frame.minY + 72, width: size.width, height: size.height),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        notice.isReleasedWhenClosed = false
+        notice.level = .statusBar
+        notice.backgroundColor = .clear
+        notice.isOpaque = false
+        notice.ignoresMouseEvents = true
+        notice.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
+        notice.contentView = content.view
+        notice.orderFrontRegardless()
+        window = notice
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + (isError ? 5 : 2)) { [weak self] in
+            guard let self, self.window === notice else { return }
+            NSAnimationContext.runAnimationGroup({ context in
+                context.duration = 0.35
+                notice.animator().alphaValue = 0
+            }, completionHandler: {
+                Task { @MainActor in notice.orderOut(nil) }
+            })
+        }
+    }
+}
+
+struct SceneNoticeView: View {
+    let text: String
+    let isError: Bool
+
+    var body: some View {
+        HStack(spacing: 9) {
+            Image(systemName: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                .foregroundColor(isError ? .orange : .white)
+            Text(text)
+                .foregroundColor(.white)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.system(size: 14, weight: .medium))
+        .frame(maxWidth: 440)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 13)
+        .background(RoundedRectangle(cornerRadius: 14).fill(Color.black.opacity(0.78)))
+    }
+}

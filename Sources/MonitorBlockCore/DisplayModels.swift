@@ -114,6 +114,11 @@ public struct DisplayInfo: Equatable, Identifiable, Sendable {
         !isBuiltin && vendorID == 0x756E6B6E && modelID == 0x76697274
     }
 
+    /// 实际接在这台 Mac 上：正在使用，或被本工具停用。合盖后的内置屏与系统虚拟屏不算。
+    public var isConnected: Bool {
+        (isEnabledForDisplay || disabledByApp) && !isVirtualPlaceholder
+    }
+
     public var isIndependentActive: Bool {
         usageMode == .main || usageMode == .extended
     }
@@ -154,16 +159,77 @@ public struct DisplayPlacement: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
-/// 可复用的命名布局预设
+/// 场景中一台显示器的状态。
+public struct SceneDisplay: Codable, Equatable, Identifiable, Sendable {
+    public var id: String { uuid }
+    public let uuid: String
+    public var name: String
+    public var isOn: Bool
+    /// 镜像源显示器的 UUID；nil 表示独立显示。
+    public var mirrorOf: String?
+    /// 外接屏硬件亮度（0–100）；读不到时为 nil，应用场景时不改亮度。
+    public var brightness: Int?
+
+    public init(uuid: String, name: String, isOn: Bool, mirrorOf: String? = nil, brightness: Int? = nil) {
+        self.uuid = uuid
+        self.name = name
+        self.isOn = isOn
+        self.mirrorOf = mirrorOf
+        self.brightness = brightness
+    }
+}
+
+/// 场景的声音输出设备（以跨重启稳定的 CoreAudio UID 识别）。
+public struct SceneAudioOutput: Codable, Equatable, Sendable {
+    public let uid: String
+    public var name: String
+
+    public init(uid: String, name: String) {
+        self.uid = uid
+        self.name = name
+    }
+}
+
+/// 命名场景。由 1.x 的布局预设扩展而来，仍存于 state.json 的 `presets`；
+/// 旧预设没有 `displays`，应用时只恢复排列与主屏，和升级前一致。
 public struct LayoutPreset: Codable, Equatable, Identifiable, Sendable {
     public let id: UUID
     public var name: String
     public var placements: [DisplayPlacement]
+    public var displays: [SceneDisplay]?
+    public var audioOutput: SceneAudioOutput?
+    /// 恰好连接这组显示器时自动应用。
+    public var appliesAutomatically: Bool
 
-    public init(id: UUID = UUID(), name: String, placements: [DisplayPlacement]) {
+    public init(
+        id: UUID = UUID(),
+        name: String,
+        placements: [DisplayPlacement],
+        displays: [SceneDisplay]? = nil,
+        audioOutput: SceneAudioOutput? = nil,
+        appliesAutomatically: Bool = false
+    ) {
         self.id = id
         self.name = name
         self.placements = placements
+        self.displays = displays
+        self.audioOutput = audioOutput
+        self.appliesAutomatically = appliesAutomatically
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        placements = try container.decode([DisplayPlacement].self, forKey: .placements)
+        displays = try container.decodeIfPresent([SceneDisplay].self, forKey: .displays)
+        audioOutput = try container.decodeIfPresent(SceneAudioOutput.self, forKey: .audioOutput)
+        appliesAutomatically = try container.decodeIfPresent(Bool.self, forKey: .appliesAutomatically) ?? false
+    }
+
+    /// 场景对应的整组显示器，包括场景中关闭的屏幕。
+    public var displayUUIDs: Set<String> {
+        Set(displays?.map(\.uuid) ?? placements.map(\.uuid))
     }
 }
 
@@ -220,9 +286,9 @@ public enum MonitorBlockError: Error, LocalizedError, Equatable, Sendable {
         case .invalidMirrorMaster(let id):
             return "所选镜像源屏幕（ID: \(id)）当前不可用或已停用。"
         case .presetNotFound:
-            return "未找到指定的布局预设。"
+            return "未找到指定的场景。"
         case .noMatchingActiveDisplaysForLayout:
-            return "当前没有与该布局匹配的活跃显示器。"
+            return "场景中的显示器都未连接，未做任何更改。"
         case .configurationFailed(let code):
             return "修改显示器配置失败（CoreGraphics 错误码: \(code)）。"
         }

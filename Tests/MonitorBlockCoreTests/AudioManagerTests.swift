@@ -118,6 +118,8 @@ private final class MockDDCBackend: DDCBackend {
     var writeRawInputCalls: [(index: Int, code: DDCInputCode)] = []
     var probeCalls: [Int] = []
     var muteSupported: Bool = true
+    /// 模拟刚点亮、还没响应 DDC 的显示器：前几次写亮度失败
+    var brightnessFailures = 0
 
     func listEndpoints() -> [DDCDisplayEndpoint] {
         endpoints
@@ -143,6 +145,10 @@ private final class MockDDCBackend: DDCBackend {
 
     func setBrightness(_ brightness: Int, endpointIndex: Int) -> Bool {
         setBrightnessCalls.append((endpointIndex, brightness))
+        if brightnessFailures > 0 {
+            brightnessFailures -= 1
+            return false
+        }
         hardwareBrightness[endpointIndex] = brightness
         return true
     }
@@ -1172,5 +1178,83 @@ struct AudioManagerTests {
 
         // 缺 UUID 时不允许下发
         #expect(InputProbeWriteGuard.resolveCommandTarget(displayUUID: nil, currentMapping: before) == nil)
+    }
+
+    // MARK: - 场景的亮度与声音输出
+
+    private func sceneFixture() -> (AudioManager, MockAudioBackend, MockDDCBackend, [DisplayInfo]) {
+        let audio = MockAudioBackend()
+        audio.devices = [
+            AudioOutputDevice(id: 10, uid: "builtin", name: "扬声器", transport: .builtIn, isDefault: true, supportsCoreAudioVolume: true),
+            AudioOutputDevice(id: 20, uid: "usb", name: "桌面音箱", transport: .usb, isDefault: false, supportsCoreAudioVolume: true)
+        ]
+        let ddc = MockDDCBackend()
+        ddc.endpoints = [
+            DDCDisplayEndpoint(index: 0, name: "A", numericSerial: 100),
+            DDCDisplayEndpoint(index: 1, name: "B", numericSerial: 200)
+        ]
+        ddc.hardwareBrightness = [0: 80]
+        let displays = [
+            DisplayInfo(id: 2, uuid: "左屏", numericSerial: 100, name: "左屏", isBuiltin: false, isActive: true, isOnline: true, width: 1, height: 1),
+            DisplayInfo(id: 3, uuid: "右屏", numericSerial: 200, name: "右屏", isBuiltin: false, isActive: true, isOnline: true, width: 1, height: 1)
+        ]
+        let manager = AudioManager(audioBackend: audio, ddcBackend: ddc, softwareVolume: MockSoftwareVolumeBackend(), store: InMemoryStateStore())
+        return (manager, audio, ddc, displays)
+    }
+
+    private func scene(brightness: Int?, audio: String) -> LayoutPreset {
+        LayoutPreset(name: "办公", placements: [], displays: [
+            SceneDisplay(uuid: "左屏", name: "左屏", isOn: true, brightness: brightness),
+            SceneDisplay(uuid: "右屏", name: "右屏", isOn: true)
+        ], audioOutput: SceneAudioOutput(uid: audio, name: "桌面音箱"))
+    }
+
+    @Test("保存场景只记录真正读到过的亮度")
+    func sceneCapturesOnlyKnownBrightness() {
+        let (manager, _, _, displays) = sceneFixture()
+        #expect(manager.sceneDevices(for: displays).brightness.isEmpty)
+        manager.updateKnownDisplays(displays)
+        for index in 0...1 { manager.probeCapabilitiesAndBrightness(endpointIndex: index) }
+        let devices = manager.sceneDevices(for: displays)
+        #expect(devices.brightness == ["左屏": 80])
+        #expect(devices.audioOutput == SceneAudioOutput(uid: "builtin", name: "扬声器"))
+    }
+
+    @Test("应用场景时重试尚未响应的显示器，并切换声音输出；没有保存亮度的屏幕不写")
+    func sceneRestoresDevices() async {
+        let (manager, audio, ddc, displays) = sceneFixture()
+        ddc.brightnessFailures = 2
+        let issues = await manager.restoreSceneDevices(scene(brightness: 35, audio: "usb"), displays: { displays }, pause: {})
+        #expect(issues.isEmpty)
+        #expect(ddc.hardwareBrightness == [0: 35])
+        #expect(ddc.setBrightnessCalls.allSatisfy { $0.index == 0 })
+        #expect(audio.selectedDeviceIDs == [20])
+    }
+
+    @Test("端口索引在重试期间换给另一台屏时，亮度仍只写到目标显示器")
+    @MainActor
+    func sceneBrightnessFollowsDisplay() async {
+        let (manager, _, ddc, displays) = sceneFixture()
+        ddc.brightnessFailures = 1
+        let issues = await manager.restoreSceneDevices(scene(brightness: 35, audio: "builtin"), displays: { displays }) {
+            ddc.endpoints = [
+                DDCDisplayEndpoint(index: 0, name: "B", numericSerial: 200),
+                DDCDisplayEndpoint(index: 1, name: "A", numericSerial: 100)
+            ]
+        }
+        #expect(issues.isEmpty)
+        #expect(ddc.setBrightnessCalls.map(\.index) == [0, 1])
+    }
+
+    @Test("亮度或声音输出始终不可用时如实说明，失败的亮度不进缓存")
+    func sceneReportsUnavailableDevices() async {
+        let (manager, audio, ddc, displays) = sceneFixture()
+        manager.updateKnownDisplays(displays)
+        manager.probeCapabilitiesAndBrightness(endpointIndex: 0)
+        ddc.brightnessFailures = .max
+        let issues = await manager.restoreSceneDevices(scene(brightness: 35, audio: "gone"), displays: { displays }, pause: {})
+        #expect(issues == ["「左屏」亮度未恢复", "声音输出「桌面音箱」不可用"])
+        #expect(audio.selectedDeviceIDs.isEmpty)
+        #expect(manager.sceneDevices(for: displays).brightness == ["左屏": 80])
     }
 }

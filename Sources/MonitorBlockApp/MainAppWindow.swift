@@ -222,7 +222,7 @@ struct MainAppRootView: View {
         case .displays:
             return "独立控制每台显示器的开关、主屏幕 / 拓展 / 镜像模式、硬件亮度、输入源与自定义命名"
         case .arrangement:
-            return "拖拽排布多屏相对坐标与主屏位置，保存并一键切换命名布局预设"
+            return "拖拽调整屏幕位置与主屏，把当前设置存为场景一键恢复"
         case .disableRules:
             return "为任意屏幕定制“关闭它之后剩余屏幕的排布与主屏”，重新开启时自动恢复"
         case .audio:
@@ -308,6 +308,7 @@ struct MainAppRootView: View {
                         Button("恢复当前实际位置") {
                             viewModel.refresh(readHardwareDDC: false)
                         }
+                        .fixedSize()
                         Button("应用此布局") {
                             viewModel.applyLiveLayout()
                         }
@@ -316,12 +317,12 @@ struct MainAppRootView: View {
 
                         Spacer()
 
-                        TextField("输入预设名（如：办公三屏）", text: $viewModel.newPresetName)
+                        TextField("场景名称（如：办公桌）", text: $viewModel.newPresetName)
                             .textFieldStyle(.roundedBorder)
-                            .frame(width: 200)
+                            .frame(minWidth: 120, maxWidth: 200)
 
-                        Button("保存为预设") {
-                            viewModel.saveCurrentAsPreset()
+                        Button("保存为场景") {
+                            viewModel.saveArrangementAsScene()
                         }
                         .disabled(viewModel.livePlacements.isEmpty)
                     }
@@ -330,51 +331,81 @@ struct MainAppRootView: View {
 
             SurfaceCard {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("已保存的布局预设")
+                    Text("场景")
                         .font(.system(size: 13.5, weight: .semibold))
 
                     if viewModel.presets.isEmpty {
-                        Text("暂无布局预设。在上方拖拽排好屏幕位置后输入名称并点击「保存为预设」，即可在菜单栏和主窗口一键切换。")
+                        Text("场景会记住屏幕开关、主屏、排列、镜像、亮度与声音输出，在菜单栏点一下即可恢复。先把屏幕调成想要的样子，再在上方命名保存。")
                             .font(.caption)
                             .foregroundColor(.secondary)
                     } else {
-                        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
-                            ForEach(viewModel.presets) { preset in
-                                HStack(spacing: 8) {
-                                    Button {
-                                        viewModel.applyPreset(preset)
-                                    } label: {
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(preset.name)
-                                                .font(.system(size: 12.5, weight: .semibold))
-                                                .lineLimit(1)
-                                            Text("\(preset.placements.count) 块屏幕")
-                                                .font(.caption2)
-                                                .foregroundColor(.secondary)
-                                        }
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                    }
-                                    .buttonStyle(.plain)
-
-                                    Button {
-                                        viewModel.deletePreset(preset)
-                                    } label: {
-                                        Image(systemName: "trash")
-                                            .font(.caption)
-                                            .foregroundColor(.secondary)
-                                    }
-                                    .buttonStyle(.plain)
-                                    .help("删除此预设")
-                                }
-                                .padding(10)
-                                .background(Color.primary.opacity(0.05))
-                                .cornerRadius(8)
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 10)], spacing: 10) {
+                            ForEach(viewModel.presets) { scene in
+                                sceneCard(scene)
                             }
                         }
                     }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
+    }
+
+    private func sceneCard(_ scene: LayoutPreset) -> some View {
+        let isCurrent = viewModel.currentSceneID == scene.id
+        return HStack(spacing: 8) {
+            Button {
+                viewModel.applyScene(scene)
+            } label: {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(scene.name)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundColor(isCurrent ? .accentColor : .primary)
+                            .lineLimit(1)
+                        if scene.appliesAutomatically {
+                            PillTag(text: "自动", color: .accentColor)
+                        }
+                    }
+                    .frame(height: 17)
+                    Text(viewModel.sceneSummary(scene))
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("切换到「\(scene.name)」")
+
+            Menu {
+                Toggle(
+                    "连接这组显示器时自动应用",
+                    isOn: Binding(
+                        get: { scene.appliesAutomatically },
+                        set: { viewModel.setScene(scene, appliesAutomatically: $0) }
+                    )
+                )
+                Button("用当前设置更新") {
+                    viewModel.saveScene(name: scene.name)
+                }
+                Divider()
+                Button("删除", role: .destructive) {
+                    viewModel.deletePreset(scene)
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .foregroundColor(.secondary)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .accessibilityLabel("「\(scene.name)」的选项")
+        }
+        .padding(10)
+        .background(isCurrent ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.05))
+        .cornerRadius(8)
     }
 
     // MARK: - Section 3: Disable Rules

@@ -9,6 +9,8 @@ struct MenuBarPopoverView: View {
         VStack(spacing: 10) {
             headerBar
 
+            sceneBar
+
             Picker("", selection: $viewModel.popoverTab) {
                 ForEach(AppViewModel.PopoverTab.allCases) { tab in
                     Text(tab.rawValue).tag(tab)
@@ -102,6 +104,59 @@ struct MenuBarPopoverView: View {
             .buttonStyle(.plain)
             .help("打开完整桌面主窗口（侧边栏大界面）")
         }
+    }
+
+    // MARK: - Scenes
+
+    private var sceneBar: some View {
+        HStack(alignment: .top, spacing: 6) {
+            if viewModel.presets.isEmpty {
+                Button {
+                    viewModel.promptSavePreset()
+                } label: {
+                    Label("把当前设置保存为场景", systemImage: "plus")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 28)
+                        .background(Color.primary.opacity(0.055))
+                        .cornerRadius(7)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("保存屏幕开关、主屏、排列、镜像、亮度与声音输出，之后一键恢复")
+            } else {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: min(viewModel.presets.count, 3)), spacing: 6) {
+                    ForEach(viewModel.presets) { scene in
+                        sceneChip(scene)
+                    }
+                }
+                .layoutPriority(1)
+                headerIconButton(symbol: "plus", help: "把当前设置保存为场景") {
+                    viewModel.promptSavePreset()
+                }
+            }
+        }
+    }
+
+    private func sceneChip(_ scene: LayoutPreset) -> some View {
+        let isCurrent = viewModel.currentSceneID == scene.id
+        return Button {
+            viewModel.applyScene(scene)
+        } label: {
+            Text(scene.name)
+                .font(.system(size: 11.5, weight: isCurrent ? .semibold : .medium))
+                .lineLimit(1)
+                .padding(.horizontal, 8)
+                .frame(maxWidth: .infinity)
+                .frame(height: 26)
+                .foregroundColor(isCurrent ? .accentColor : .primary)
+                .background(isCurrent ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.055))
+                .cornerRadius(7)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("切换到「\(scene.name)」：\(viewModel.sceneSummary(scene))")
+        .accessibilityAddTraits(isCurrent ? .isSelected : [])
     }
 
     private var mappedSectionForCurrentTab: AppViewModel.MainWindowSection {
@@ -399,52 +454,6 @@ struct MenuBarPopoverView: View {
                         placements: viewModel.livePlacements,
                         mirroredDisplays: viewModel.displays.filter { $0.usageMode.isMirrored }
                     )
-                }
-            }
-
-            SurfaceCard {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text("布局预设")
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundColor(.secondary)
-                        Spacer()
-                        Button("+ 保存当前布局") {
-                            viewModel.promptSavePreset()
-                        }
-                        .font(.caption)
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                    }
-
-                    if viewModel.presets.isEmpty {
-                        Text("暂无已保存的预设。点击右上角「保存当前布局」即可一键快速切换。")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                            .padding(.vertical, 4)
-                    } else {
-                        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
-                            ForEach(viewModel.presets) { preset in
-                                Button {
-                                    viewModel.applyPreset(preset)
-                                } label: {
-                                    HStack {
-                                        Image(systemName: "rectangle.3.group")
-                                            .font(.caption)
-                                        Text(preset.name)
-                                            .font(.system(size: 11.5, weight: .medium))
-                                            .lineLimit(1)
-                                        Spacer()
-                                    }
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 7)
-                                    .background(Color.primary.opacity(0.055))
-                                    .cornerRadius(7)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
                 }
             }
 

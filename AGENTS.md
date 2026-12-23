@@ -24,6 +24,7 @@ The owner's standing instructions are:
 
 - `Package.swift`: SwiftPM package, macOS 13+, swift-tools-version 5.9.
 - `Sources/MonitorBlockCore/`: library with the logic and no UI. `DisplayManager` and `DisplayBackend` (CoreGraphics display configuration, always `kCGConfigureForSession`), `DDCController` (DDC/CI over I2C), `AudioManager` and `SoftwareVolumeEngine` (CoreAudio, Audio Process Tap), `StateStore` (persisted state), and small pure helpers such as `MenuBarPanelPlacement` and `StatusBarPresentation`.
+- Scenes (saved as `presets` in `state.json`) are in `DisplayManager+Scenes.swift` (save and apply), `SceneAutomation.swift` (when a scene applies itself) and `AudioManager+Scenes.swift` (brightness and sound output). Scenes switch displays only through `DisplayManager.switchPower`, the same guarded path as manual changes.
 - `Sources/MonitorBlockApp/`: the AppKit and SwiftUI app. `AppDelegate`, the status item and menu bar panel (`MenuBarPanelController`, `MenuBarPopoverView`), the main window (`MainAppWindow`) and `LaunchAtLoginManager`.
 - `Tests/MonitorBlockCoreTests/`: tests for the Core library, written with Swift Testing (`@Test`, `@Suite`). They use mock backends and never touch real displays or audio devices. Test names are in Chinese; follow that.
 - `scripts/bundle_app.sh`: builds the release binary and assembles `build/MonitorBlock.app`, including its `Info.plist`, then signs it ad-hoc.
@@ -41,7 +42,7 @@ Keep the logic that can be tested in `MonitorBlockCore` and test it there. The a
 Run these from the repository root. GitHub Actions minutes may run out, so run everything locally before you push. Don't rely on CI alone.
 
 ```sh
-swift test                  # builds debug and runs all tests (46 tests at the time of writing, about 20 s)
+swift test                  # builds debug and runs all tests (83 tests at the time of writing, about 20 s)
 ./scripts/bundle_app.sh     # release build + build/MonitorBlock.app with ad-hoc signature (about 25 s)
 plutil -lint build/MonitorBlock.app/Contents/Info.plist
 python3 -B -m unittest discover -s Tests   # release and pull request scripts
